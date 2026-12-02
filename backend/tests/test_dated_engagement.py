@@ -1,5 +1,7 @@
 import unittest
+from base64 import b64decode
 from datetime import date
+from email import message_from_string, policy
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
@@ -9,7 +11,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.dated_engagement import engagement_for_date, engagement_for_range
 from app.db import Base
-from app.routes import CampaignReportEmailIn, email_campaign_engagement
+from app.routes import CampaignReportEmailIn, _deliver_report, email_campaign_engagement
 
 
 class DatedEngagementTests(unittest.TestCase):
@@ -20,15 +22,49 @@ class DatedEngagementTests(unittest.TestCase):
         report = CampaignReportEmailIn(
             from_date=date(2026, 11, 24), to_date=date(2026, 11, 25),
             to=["reports@example.test"], columns=["Campaign / Email", "Sent"],
-            rows=[{"cells": ["Travilo <E9>", "1"], "summary": False}],
+            rows=[
+                {"cells": ["Travilo", "1"], "summary": True, "group": 0},
+                {"cells": ["Travilo <E9>", "1"], "summary": False, "group": 0},
+                {"cells": ["PrimeVAT / E3", "5"], "summary": False, "group": 1},
+            ],
         )
         with Session(engine) as db, patch("app.routes._deliver_report", return_value=(True, None)) as send:
             self.assertTrue(email_campaign_engagement(report, db)["delivered"])
-            html = send.call_args.kwargs["extra_html"]
+            html = send.call_args.kwargs["report_html"]
             self.assertIn("Travilo &lt;E9&gt;", html)
             self.assertNotIn("Open Rate", html)
             self.assertNotIn("E1", html)
             self.assertIn("Travilo <E9> | 1", send.call_args.kwargs["plain_text"])
+            self.assertEqual(html.count("<details "), 2)
+            name, attachment = send.call_args.kwargs["attachment"]
+            self.assertTrue(name.endswith(".html"))
+            self.assertEqual(attachment.count("<details "), 2)
+            self.assertNotIn("<details open", attachment)
+            self.assertIn("PrimeVAT / E3", attachment)
+
+    def test_interactive_attachment_survives_both_report_transports(self):
+        recipients = ["reports@example.test"]
+        attachment = ("report.html", "<details><summary>Steps</summary>E1</details>")
+        settings = {"smtp_host": "smtp.example.test", "smtp_user": "test", "smtp_from": "sender@example.test"}
+        args = (None, settings, "Report", "Intro", recipients)
+        options = {"report_html": "<p>Styled report</p>", "plain_text": "Report text", "attachment": attachment}
+        with patch("app.routes.smtplib.SMTP") as smtp:
+            self.assertTrue(_deliver_report(*args, **options)[0])
+            raw = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
+            message = message_from_string(raw, policy=policy.default)
+            part, = message.iter_attachments()
+            self.assertEqual(part.get_filename(), attachment[0])
+            self.assertEqual(part.get_content(), attachment[1])
+            self.assertIn("Styled report", message.get_body(preferencelist=("html",)).get_content())
+        with (patch("app.routes.smtplib.SMTP", side_effect=OSError("SMTP unavailable")),
+              patch("app.routes.ep.credentials", return_value={"owner_id": "owner", "token": "test", "smtp_user_name": "test"}),
+              patch("app.routes.sc.send_mail") as sendclean):
+            self.assertTrue(_deliver_report(*args, **options)[0])
+            payload = sendclean.call_args.args[3]
+            part, = payload["attachments"]
+            self.assertEqual(part["name"], attachment[0])
+            self.assertEqual(b64decode(part["content"]).decode(), attachment[1])
+            self.assertEqual(payload["text"], "Report text")
 
     def test_local_send_date_and_message_id_define_the_cohort(self):
         engine = create_engine("sqlite://")

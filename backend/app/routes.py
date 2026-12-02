@@ -12,7 +12,6 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from html import escape
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -3576,7 +3575,8 @@ def _require_cron(x_cron_secret: str):
         raise HTTPException(status_code=401, detail="Bad cron secret")
 
 
-def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link="", extra_html=""):
+def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link="", extra_html="",
+                       plain_text=None, report_html=None, attachment=None):
     """Send the report through SendClean - the channel every other send already uses.
 
     SendClean's SMTP relay rejects these credentials (535), but its API works, so this
@@ -3587,7 +3587,7 @@ def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link=
     if not (creds.get("owner_id") and creds.get("token") and creds.get("smtp_user_name")):
         return False, "SendClean owner ID, token and SMTP username must all be configured"
 
-    html = branded_report_html(
+    html = report_html or branded_report_html(
         subject, body_text,
         from_name=settings.get("default_from_name") or "Sendwise",
         sheet_link=sheet_link,
@@ -3598,6 +3598,15 @@ def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link=
     if not sender:
         return False, "no sender address is configured (default_reply_to)"
 
+    content = {"html": html}
+    if plain_text is not None:
+        content["text"] = plain_text
+    if attachment:
+        filename, document = attachment
+        content["attachments"] = [{
+            "type": "text/html", "name": filename,
+            "content": base64.b64encode(document.encode("utf-8")).decode("ascii"),
+        }]
     failures = []
     for addr in recipients:
         try:
@@ -3606,7 +3615,7 @@ def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link=
                 "from_email": sender,
                 "from_name": settings.get("default_from_name") or "Sendwise",
                 "to": [{"email": addr, "type": "to"}],
-                "html": html,
+                **content,
             })
         except Exception as exc:  # noqa: BLE001 - one bad address must not stop the rest
             failures.append(f"{addr}: {str(exc)[:120]}")
@@ -3616,7 +3625,8 @@ def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link=
     return True, (f"partial: {'; '.join(failures)}" if failures else None)
 
 
-def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="", extra_html="", plain_text=None):
+def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="", extra_html="",
+                    plain_text=None, report_html=None, attachment=None):
     """Deliver the report by whichever channel actually works.
 
     Gmail SMTP first when the operator has configured it, otherwise SendClean. The
@@ -3625,24 +3635,26 @@ def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="",
     if not recipients:
         return False, "no report recipients are configured"
 
+    options = {"extra_html": extra_html}
+    options.update({key: value for key, value in (
+        ("plain_text", plain_text), ("report_html", report_html), ("attachment", attachment),
+    ) if value is not None})
     if settings.get("smtp_host") and settings.get("smtp_user"):
-        smtp_options = {"extra_html": extra_html}
-        if plain_text is not None:
-            smtp_options["plain_text"] = plain_text
-        delivered, err = _smtp_deliver(settings, subject, body_text, recipients, **smtp_options)
+        delivered, err = _smtp_deliver(settings, subject, body_text, recipients, **options)
         if delivered:
             return True, None
         # Fall through to SendClean rather than fail the whole report on SMTP.
         fallback_ok, fallback_err = _sendclean_deliver(db, settings, subject, body_text,
-                                                       recipients, sheet_link, extra_html=extra_html)
+                                                       recipients, sheet_link, **options)
         if fallback_ok:
             return True, f"SMTP failed ({err}); delivered via SendClean"
         return False, f"SMTP failed ({err}); SendClean failed ({fallback_err})"
 
-    return _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link, extra_html=extra_html)
+    return _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link, **options)
 
 
-def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extra_html="", plain_text=None):
+def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extra_html="",
+                  plain_text=None, report_html=None, attachment=None):
     """Send via configured Gmail SMTP. Returns (delivered, error)."""
     smtp_host = settings.get("smtp_host")
     if not smtp_host or not settings.get("smtp_user") or not recipients:
@@ -3652,13 +3664,21 @@ def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extr
             settings.get("smtp_from") or settings.get("default_reply_to") or "sendwise@localhost",
             role="smtp_from",
         )
-        html = branded_report_html(subject, body_text, sheet_link="", product=product, extra_html=extra_html)
-        msg = MIMEMultipart("alternative")
+        html = report_html or branded_report_html(subject, body_text, sheet_link="", product=product, extra_html=extra_html)
+        alternatives = MIMEMultipart("alternative")
+        alternatives.attach(MIMEText(body_text if plain_text is None else plain_text, "plain", "utf-8"))
+        alternatives.attach(MIMEText(html, "html", "utf-8"))
+        msg = alternatives
+        if attachment:
+            filename, document = attachment
+            msg = MIMEMultipart("mixed")
+            msg.attach(alternatives)
+            part = MIMEText(document, "html", "utf-8")
+            part.add_header("Content-Disposition", "attachment", filename=filename)
+            msg.attach(part)
         msg["Subject"] = subject
         msg["From"] = settings.get("smtp_from") or settings.get("default_reply_to") or "sendwise@localhost"
         msg["To"] = ", ".join(recipients)
-        msg.attach(MIMEText(body_text if plain_text is None else plain_text, "plain"))
-        msg.attach(MIMEText(html, "html"))
         with smtplib.SMTP(smtp_host, int(settings.get("smtp_port", 587)), timeout=25) as server:
             server.starttls()
             server.login(settings.get("smtp_user", ""), settings.get("smtp_app_password", ""))
@@ -4181,6 +4201,7 @@ CampaignReportColumn = Literal[
 
 class CampaignReportRow(BaseModel):
     summary: bool
+    group: int | None = Field(default=None, ge=0)
     cells: list[str] = Field(min_length=1, max_length=8)
 
 
@@ -4195,6 +4216,8 @@ class CampaignReportEmailIn(BaseModel):
 @router.post("/reports/campaign-engagement/email", dependencies=[Depends(require_user)])
 def email_campaign_engagement(body: CampaignReportEmailIn, db: Session = Depends(get_db)):
     """Email the same selected table snapshot that the operator reviewed."""
+    from .campaign_report_email import render_campaign_report
+
     _validate_engagement_dates(body.from_date, body.to_date)
     recipients = list(dict.fromkeys(addr.strip().lower() for addr in body.to))
     if any(len(addr) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", addr)
@@ -4208,24 +4231,21 @@ def email_campaign_engagement(body: CampaignReportEmailIn, db: Session = Depends
 
     period = str(body.from_date) if body.from_date == body.to_date else f"{body.from_date} to {body.to_date}"
     subject = f"Sendwise campaign engagement | {period}"
-    heads = "".join(f'<th scope="col" style="padding:8px;text-align:left">{escape(name)}</th>'
-                    for name in body.columns)
-    rows = []
-    for row in body.rows:
-        style = "background:#eef1ff;font-weight:bold" if row.summary else "background:#ffffff"
-        cells = "".join(f'<td style="padding:8px;border-bottom:1px solid #e1e6ef">{escape(cell)}</td>'
-                        for cell in row.cells)
-        rows.append(f'<tr style="{style}">{cells}</tr>')
-    table = (
-        '<table style="border-collapse:collapse;width:100%;font-size:13px">'
-        f'<thead style="background:#202849;color:#ffffff"><tr>{heads}</tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table>'
+    render_args = (subject, period, body.columns, body.rows)
+    attachment = (
+        f"sendwise-engagement-{body.from_date}_{body.to_date}.html",
+        render_campaign_report(*render_args),
     )
+    html = render_campaign_report(*render_args, for_email=True)
+    if len(html.encode("utf-8")) > 90_000:
+        html = render_campaign_report(*render_args, for_email=True, summaries_only=True)
+        if len(html.encode("utf-8")) > 90_000:
+            html = render_campaign_report(subject, period, body.columns, (), for_email=True, summaries_only=True)
     settings = {s.key: _setting_dict(s) for s in db.query(models.Setting).all()}
     text_rows = [" | ".join(body.columns)] + [" | ".join(row.cells) for row in body.rows]
     intro = f"Campaign engagement for email sends from {period} (Dhaka time)."
     delivered, error = _deliver_report(
-        db, settings, subject, intro, recipients, extra_html=table,
+        db, settings, subject, intro, recipients, report_html=html, attachment=attachment,
         plain_text=f"{intro}\n\n" + "\n".join(text_rows),
     )
     db.add(models.Job(

@@ -150,9 +150,9 @@ export default function DatedCampaignEngagement({ recipients }) {
   function tableSnapshot() {
     return {
       columns: visibleColumns.map(([, label]) => label),
-      rows: groups.flatMap(({ summary, rows }) => [
-        ...(summary ? [{ summary: true, cells: visibleColumns.map(([key]) => cellText(summary, key)) }] : []),
-        ...rows.map((row) => ({ summary: false, cells: visibleColumns.map(([key]) => cellText(row, key)) })),
+      rows: groups.flatMap(({ summary, rows }, group) => [
+        ...(summary ? [{ group, summary: true, cells: visibleColumns.map(([key]) => cellText(summary, key)) }] : []),
+        ...rows.map((row) => ({ group, summary: false, cells: visibleColumns.map(([key]) => cellText(row, key)) })),
       ]),
     };
   }
@@ -288,7 +288,7 @@ export default function DatedCampaignEngagement({ recipients }) {
             <button type="submit" className="btn btn-primary" disabled={sending || !rowCount}>
               {sending ? "Sending…" : "Send selected report"}
             </button>
-            <p className="hint">The email includes the {rowCount} selected rows and {visibleColumns.length} columns below.</p>
+            <p className="hint">The email includes the {rowCount} selected rows and {visibleColumns.length} columns below, with an expandable HTML copy attached.</p>
             {emailResult && <div className={"note " + (emailResult.error ? "n-warn" : "n-info")} role="status">
               {emailResult.delivered ? "Report email submitted. " : "Report email could not be sent. "}
               {emailResult.error}
