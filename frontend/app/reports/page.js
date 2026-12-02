@@ -151,7 +151,7 @@ export default function ReportsPage() {
         </div>
       </div>
 
-      <DatedCampaignEngagement />
+      <DatedCampaignEngagement recipients={data?.recipients} />
       {error && <div className="note n-warn">⚠ {error}</div>}
       {flash && <div className="note n-success">✓ {flash}</div>}
       {!data && !error && <div className="loading"><span className="spinner" /> Loading report…</div>}

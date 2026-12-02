@@ -12,12 +12,13 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+from html import escape
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Header, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text as _sql_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
@@ -3615,7 +3616,7 @@ def _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link=
     return True, (f"partial: {'; '.join(failures)}" if failures else None)
 
 
-def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="", extra_html=""):
+def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="", extra_html="", plain_text=None):
     """Deliver the report by whichever channel actually works.
 
     Gmail SMTP first when the operator has configured it, otherwise SendClean. The
@@ -3625,7 +3626,10 @@ def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="",
         return False, "no report recipients are configured"
 
     if settings.get("smtp_host") and settings.get("smtp_user"):
-        delivered, err = _smtp_deliver(settings, subject, body_text, recipients, extra_html=extra_html)
+        smtp_options = {"extra_html": extra_html}
+        if plain_text is not None:
+            smtp_options["plain_text"] = plain_text
+        delivered, err = _smtp_deliver(settings, subject, body_text, recipients, **smtp_options)
         if delivered:
             return True, None
         # Fall through to SendClean rather than fail the whole report on SMTP.
@@ -3638,7 +3642,7 @@ def _deliver_report(db, settings, subject, body_text, recipients, sheet_link="",
     return _sendclean_deliver(db, settings, subject, body_text, recipients, sheet_link, extra_html=extra_html)
 
 
-def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extra_html=""):
+def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extra_html="", plain_text=None):
     """Send via configured Gmail SMTP. Returns (delivered, error)."""
     smtp_host = settings.get("smtp_host")
     if not smtp_host or not settings.get("smtp_user") or not recipients:
@@ -3653,7 +3657,7 @@ def _smtp_deliver(settings, subject, body_text, recipients, product="ibos", extr
         msg["Subject"] = subject
         msg["From"] = settings.get("smtp_from") or settings.get("default_reply_to") or "sendwise@localhost"
         msg["To"] = ", ".join(recipients)
-        msg.attach(MIMEText(body_text, "plain"))
+        msg.attach(MIMEText(body_text if plain_text is None else plain_text, "plain"))
         msg.attach(MIMEText(html, "html"))
         with smtplib.SMTP(smtp_host, int(settings.get("smtp_port", 587)), timeout=25) as server:
             server.starttls()
@@ -4150,13 +4154,86 @@ def stage_performance_report(slug: str = "", db: Session = Depends(get_db)):
 
 
 @router.get("/reports/campaign-engagement", dependencies=[Depends(require_user)])
-def campaign_engagement_by_date(send_date: date, db: Session = Depends(get_db)):
-    from .dated_engagement import engagement_for_date
+def campaign_engagement_by_date(
+    send_date: date | None = None, from_date: date | None = None,
+    to_date: date | None = None, db: Session = Depends(get_db),
+):
+    from .dated_engagement import engagement_for_range
 
+    if from_date is None and to_date is None:
+        from_date = to_date = send_date
+    tz = _validate_engagement_dates(from_date, to_date)
+    return engagement_for_range(db, from_date, to_date, tz, _stage_targets(db))
+
+
+def _validate_engagement_dates(from_date, to_date):
     tz = ZoneInfo("Asia/Dhaka")
-    if send_date < date(2000, 1, 1) or send_date > datetime.now(tz).date():
-        raise HTTPException(status_code=400, detail="Choose a valid send date up to today.")
-    return engagement_for_date(db, send_date, tz, _stage_targets(db))
+    if not from_date or not to_date or not date(2000, 1, 1) <= from_date <= to_date <= datetime.now(tz).date():
+        raise HTTPException(status_code=400, detail="Choose a From date on or before the To date, up to today.")
+    return tz
+
+
+CampaignReportColumn = Literal[
+    "Campaign / Email", "Product", "Email Send Date", "Sent",
+    "Open Rate", "Click Rate", "Ach. Open", "Ach. Click",
+]
+
+
+class CampaignReportRow(BaseModel):
+    summary: bool
+    cells: list[str] = Field(min_length=1, max_length=8)
+
+
+class CampaignReportEmailIn(BaseModel):
+    from_date: date
+    to_date: date
+    to: list[str] = Field(min_length=1, max_length=25)
+    columns: list[CampaignReportColumn] = Field(min_length=1, max_length=8)
+    rows: list[CampaignReportRow] = Field(min_length=1, max_length=5000)
+
+
+@router.post("/reports/campaign-engagement/email", dependencies=[Depends(require_user)])
+def email_campaign_engagement(body: CampaignReportEmailIn, db: Session = Depends(get_db)):
+    """Email the same selected table snapshot that the operator reviewed."""
+    _validate_engagement_dates(body.from_date, body.to_date)
+    recipients = list(dict.fromkeys(addr.strip().lower() for addr in body.to))
+    if any(len(addr) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", addr)
+           for addr in recipients):
+        raise HTTPException(status_code=400, detail="Enter valid report recipient email addresses.")
+    if len(set(body.columns)) != len(body.columns) or any(
+        len(row.cells) != len(body.columns) or any(len(cell) > 500 for cell in row.cells)
+        for row in body.rows
+    ):
+        raise HTTPException(status_code=400, detail="Report rows must match the selected columns.")
+
+    period = str(body.from_date) if body.from_date == body.to_date else f"{body.from_date} to {body.to_date}"
+    subject = f"Sendwise campaign engagement | {period}"
+    heads = "".join(f'<th scope="col" style="padding:8px;text-align:left">{escape(name)}</th>'
+                    for name in body.columns)
+    rows = []
+    for row in body.rows:
+        style = "background:#eef1ff;font-weight:bold" if row.summary else "background:#ffffff"
+        cells = "".join(f'<td style="padding:8px;border-bottom:1px solid #e1e6ef">{escape(cell)}</td>'
+                        for cell in row.cells)
+        rows.append(f'<tr style="{style}">{cells}</tr>')
+    table = (
+        '<table style="border-collapse:collapse;width:100%;font-size:13px">'
+        f'<thead style="background:#202849;color:#ffffff"><tr>{heads}</tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+    )
+    settings = {s.key: _setting_dict(s) for s in db.query(models.Setting).all()}
+    text_rows = [" | ".join(body.columns)] + [" | ".join(row.cells) for row in body.rows]
+    intro = f"Campaign engagement for email sends from {period} (Dhaka time)."
+    delivered, error = _deliver_report(
+        db, settings, subject, intro, recipients, extra_html=table,
+        plain_text=f"{intro}\n\n" + "\n".join(text_rows),
+    )
+    db.add(models.Job(
+        job_type="report", title=f"Campaign engagement report - {len(recipients)} recipient(s)",
+        detail=error or subject, status="done" if delivered else "failed", created_at=stamp(),
+    ))
+    db.commit()
+    return {"delivered": delivered, "error": error}
 
 
 def _report_date():

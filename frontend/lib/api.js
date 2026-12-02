@@ -125,8 +125,10 @@ export const api = {
   sendcleanMessages: (xUniqueId) => request(`/api/sendclean/messages?x_unique_id=${encodeURIComponent(xUniqueId)}`),
   sendcleanSend: (payload) => request("/api/sendclean/send", { method: "POST", body: JSON.stringify(payload) }),
   reports: () => request("/api/reports"),
-  datedCampaignEngagement: (date, signal) =>
-    request(`/api/reports/campaign-engagement?send_date=${encodeURIComponent(date)}`, { signal }),
+  datedCampaignEngagement: (fromDate, toDate, signal) =>
+    request(`/api/reports/campaign-engagement?${new URLSearchParams({ from_date: fromDate, to_date: toDate })}`, { signal }),
+  emailDatedCampaignEngagement: (payload) =>
+    request("/api/reports/campaign-engagement/email", { method: "POST", body: JSON.stringify(payload) }),
   refreshDelivery: () => request("/api/delivery/refresh", { method: "POST" }),
   queueDeliveryRefresh: (signal) => request("/api/delivery/refresh-jobs", { method: "POST", signal }),
   deliveryRefreshStatus: (id, signal) => request(`/api/delivery/refresh-jobs/${id}`, { signal }),

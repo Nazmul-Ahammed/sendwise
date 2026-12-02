@@ -1,4 +1,4 @@
-"""Engagement for the recipients of emails sent on one local calendar date."""
+"""Engagement for emails sent within an inclusive local date range."""
 import json
 import re
 from collections import defaultdict
@@ -50,19 +50,24 @@ def _history_rows(db, lower, upper):
 
 
 def engagement_for_date(db, day, tz, targets):
+    return engagement_for_range(db, day, day, tz, targets)
+
+
+def engagement_for_range(db, from_date, to_date, tz, targets):
     # Widen the DB window by a day on both sides for historical UTC and offset
     # strings. The exact local-date check is applied after parsing each record.
-    lower = (day - timedelta(days=1)).isoformat()
-    upper = (day + timedelta(days=2)).isoformat()
+    lower = (from_date - timedelta(days=1)).isoformat()
+    upper = (to_date + timedelta(days=2)).isoformat()
     cohorts = defaultdict(lambda: defaultdict(dict))
 
     def include(slug, ref, email, xid, sent_at):
-        if _local_day(sent_at, tz) != day or not email:
+        day = _local_day(sent_at, tz)
+        if day is None or not from_date <= day <= to_date or not email:
             return
         key = email.strip().lower()
         if not key:
             return
-        ids = cohorts[slug][str(ref or "E1").upper()].setdefault(key, set())
+        ids = cohorts[slug][(day.isoformat(), str(ref or "E1").upper())].setdefault(key, set())
         if xid:
             ids.add(xid)
 
@@ -130,14 +135,14 @@ def engagement_for_date(db, day, tz, targets):
         sum_sent = sum_opens = sum_clicks = 0
         measurable = False
         open_expected = click_expected = open_achieved = click_achieved = 0
-        for ref in sorted(meta.keys() | cohorts[slug].keys(), key=ref_order):
+        for day, ref in sorted(cohorts[slug], key=lambda key: (key[0], ref_order(key[1]))):
             i, row = meta.get(ref, (ref_order(ref)[0], {}))
             try:
                 stage = int(row.get("journey_phase") or row.get("stage") or i)
             except (ValueError, TypeError, OverflowError):
                 stage = 1
             target = tmap.get(max(1, min(stage, max_stage)), {})
-            recipients = cohorts[slug].get(ref, {})
+            recipients = cohorts[slug][day, ref]
             n = len(recipients)
             can_measure = any(recipients.values())
             opened = sum(any((xid, email) in opens for xid in ids) for email, ids in recipients.items())
@@ -146,7 +151,9 @@ def engagement_for_date(db, day, tz, targets):
             expected_opens = n * open_floor / 100 if can_measure and open_floor else 0
             expected_clicks = n * click_floor / 100 if can_measure and click_floor else 0
             steps.append({
-                "ref": ref, "date": day.isoformat() if n else None, "sent": n,
+                "ref": ref, "date": day, "sent": n,
+                "opened": opened, "clicked": clicked,
+                "expected_opens": expected_opens, "expected_clicks": expected_clicks,
                 "open_rate": pct(opened, n) if can_measure else None,
                 "click_rate": pct(clicked, n) if can_measure else None,
                 "achievement_open": achievement(opened, expected_opens),
@@ -165,11 +172,14 @@ def engagement_for_date(db, day, tz, targets):
                 click_achieved += clicked
         output.append({
             "slug": slug, "campaign": title or slug, "product": product or "",
-            "date": day.isoformat(), "sent": sum_sent,
+            "date": steps[0]["date"], "last_date": steps[-1]["date"], "sent": sum_sent,
             "open_rate": pct(sum_opens, sum_sent) if measurable else None,
             "click_rate": pct(sum_clicks, sum_sent) if measurable else None,
             "achievement_open": achievement(open_achieved, open_expected),
             "achievement_click": achievement(click_achieved, click_expected),
             "emails": steps,
         })
-    return {"date": day.isoformat(), "timezone": str(tz), "campaigns": output}
+    return {
+        "date": from_date.isoformat(), "from_date": from_date.isoformat(),
+        "to_date": to_date.isoformat(), "timezone": str(tz), "campaigns": output,
+    }

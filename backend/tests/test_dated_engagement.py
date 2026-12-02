@@ -1,16 +1,35 @@
 import unittest
 from datetime import date
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app import models
-from app.dated_engagement import engagement_for_date
+from app.dated_engagement import engagement_for_date, engagement_for_range
 from app.db import Base
+from app.routes import CampaignReportEmailIn, email_campaign_engagement
 
 
 class DatedEngagementTests(unittest.TestCase):
+    def test_email_contains_only_the_selected_snapshot(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        report = CampaignReportEmailIn(
+            from_date=date(2026, 11, 24), to_date=date(2026, 11, 25),
+            to=["reports@example.test"], columns=["Campaign / Email", "Sent"],
+            rows=[{"cells": ["Travilo <E9>", "1"], "summary": False}],
+        )
+        with Session(engine) as db, patch("app.routes._deliver_report", return_value=(True, None)) as send:
+            self.assertTrue(email_campaign_engagement(report, db)["delivered"])
+            html = send.call_args.kwargs["extra_html"]
+            self.assertIn("Travilo &lt;E9&gt;", html)
+            self.assertNotIn("Open Rate", html)
+            self.assertNotIn("E1", html)
+            self.assertIn("Travilo <E9> | 1", send.call_args.kwargs["plain_text"])
+
     def test_local_send_date_and_message_id_define_the_cohort(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
@@ -60,12 +79,16 @@ class DatedEngagementTests(unittest.TestCase):
             oneoff, people = result["campaigns"]
             self.assertEqual([oneoff["sent"], people["sent"]], [1, 2])
             self.assertEqual(people["product"], "PeopleDesk")
-            e1, e2, e3 = people["emails"]
+            e1, = people["emails"]
             self.assertEqual((e1["date"], e1["open_rate"], e1["click_rate"]), ("2026-11-21", 50, 50))
             self.assertEqual((e1["achievement_open"], e1["achievement_click"]), (100, 100))
-            self.assertEqual((e2["sent"], e3["sent"]), (0, 0))
-            self.assertIsNone(e2["date"])
-            self.assertIsNone(e3["open_rate"])
+            range_result = engagement_for_range(db, day, date(2026, 11, 22), tz, targets)
+            ranged_people = range_result["campaigns"][1]
+            self.assertEqual(ranged_people["sent"], 3)
+            self.assertEqual((ranged_people["date"], ranged_people["last_date"]), ("2026-11-21", "2026-11-22"))
+            self.assertEqual([(r["ref"], r["date"], r["sent"]) for r in ranged_people["emails"]],
+                             [("E1", "2026-11-21", 2), ("E2", "2026-11-22", 1)])
+            self.assertEqual(ranged_people["click_rate"], 66.67)
             self.assertEqual(engagement_for_date(db, date(2026, 11, 20), tz, targets)["campaigns"], [])
 
 
