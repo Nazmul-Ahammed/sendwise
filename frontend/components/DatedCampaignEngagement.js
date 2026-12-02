@@ -31,7 +31,7 @@ function MetricCells({ row }) {
 }
 
 export default function DatedCampaignEngagement() {
-  const [date, setDate] = useState("");
+  const [today, setToday] = useState("");
   const [report, setReport] = useState(null);
   const [open, setOpen] = useState(new Set());
   const [loading, setLoading] = useState(false);
@@ -39,12 +39,14 @@ export default function DatedCampaignEngagement() {
   const request = useRef(null);
 
   useEffect(() => {
-    setDate(dhakaToday());
+    setToday(dhakaToday());
     return () => request.current?.abort();
   }, []);
 
   async function generate(event) {
     event.preventDefault();
+    const date = new FormData(event.currentTarget).get("send_date");
+    if (!date) return;
     request.current?.abort();
     const controller = new AbortController();
     request.current = controller;
@@ -79,11 +81,10 @@ export default function DatedCampaignEngagement() {
       <form className="inline" onSubmit={generate}>
         <label className="inline">
           <span>Email send date</span>
-          <input className="input" style={{ width: "auto" }} type="date"
-            value={date} min="2000-01-01" max={date ? dhakaToday() : undefined}
-            onChange={(event) => setDate(event.target.value)} required />
+          {today && <input className="input" style={{ width: "auto" }} type="date" name="send_date"
+            defaultValue={today} min="2000-01-01" max={today} required />}
         </label>
-        <button className="btn btn-primary" type="submit" disabled={!date || loading}>
+        <button className="btn btn-primary" type="submit" disabled={!today || loading}>
           {loading ? "Generating…" : "Generate report"}
         </button>
       </form>
