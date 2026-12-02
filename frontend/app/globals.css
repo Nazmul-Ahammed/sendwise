@@ -509,6 +509,15 @@ table.audience-sheet input::placeholder { color: var(--ink-4); }
 .audience-skip-blocked { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; cursor: pointer; }
 .audience-sheet-actions { margin-top: 14px; }
 .audience-layout { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); gap: 16px; align-items: start; }
+.t .dated-campaign-parent > th,
+.t .dated-campaign-child > th { text-align: left; text-transform: none; letter-spacing: normal; }
+.t .dated-campaign-child > th { padding-inline-start: 36px; }
+.dated-campaign-toggle {
+  display: inline-flex; align-items: baseline; gap: 8px; text-align: left; min-height: 32px;
+  border: 0; border-radius: 4px; background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.dated-campaign-toggle:hover { text-decoration: underline; }
+.dated-campaign-count { display: block; padding-inline-start: 16px; }
 @media (max-width: 850px) {
   .audience-layout { grid-template-columns: minmax(0, 1fr); }
 }

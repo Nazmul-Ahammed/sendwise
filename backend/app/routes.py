@@ -9,7 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Literal
@@ -4147,6 +4147,16 @@ def _stage_table_html(report):
 def stage_performance_report(slug: str = "", db: Session = Depends(get_db)):
     """Per campaign + stage performance against the stage targets (opens/clicks)."""
     return _stage_performance(db, slug)
+
+
+@router.get("/reports/campaign-engagement", dependencies=[Depends(require_user)])
+def campaign_engagement_by_date(send_date: date, db: Session = Depends(get_db)):
+    from .dated_engagement import engagement_for_date
+
+    tz = ZoneInfo("Asia/Dhaka")
+    if send_date < date(2000, 1, 1) or send_date > datetime.now(tz).date():
+        raise HTTPException(status_code=400, detail="Choose a valid send date up to today.")
+    return engagement_for_date(db, send_date, tz, _stage_targets(db))
 
 
 def _report_date():

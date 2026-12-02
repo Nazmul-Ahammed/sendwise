@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import AppShell from "../../components/AppShell";
 import ThresholdTable from "../../components/ThresholdTable";
 import RefreshRatesButton from "../../components/RefreshRatesButton";
+import DatedCampaignEngagement from "../../components/DatedCampaignEngagement";
 import { usePager, Pager } from "../../components/Pagination";
 import { api } from "../../lib/api";
 
@@ -150,6 +151,7 @@ export default function ReportsPage() {
         </div>
       </div>
 
+      <DatedCampaignEngagement />
       {error && <div className="note n-warn">⚠ {error}</div>}
       {flash && <div className="note n-success">✓ {flash}</div>}
       {!data && !error && <div className="loading"><span className="spinner" /> Loading report…</div>}
