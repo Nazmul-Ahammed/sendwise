@@ -1,5 +1,6 @@
 """Regression coverage for timeout-safe campaign enrollment and first dispatch."""
 import unittest
+from smtplib import SMTPDataError
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -138,6 +139,38 @@ class SequenceQueueTests(unittest.TestCase):
             .filter(models.SequenceEnrollment.current_ref == "").count(),
             1,
         )
+
+    def test_provider_total_quota_preserves_the_queue_and_stops_repeated_attempts(self):
+        seq.queue_enrollments(self.db, self.campaign, ["a@example.com", "b@example.com"])
+        self.db.add(models.Setting(key="send_transport", value="smtp"))
+        self.db.commit()
+
+        with patch.object(seq, "_send_one", side_effect=SMTPDataError(553, b"Total limit reached [2]")) as send:
+            result = seq.dispatch(self.db)
+            seq.dispatch(self.db)
+
+        send.assert_called_once()
+        self.assertEqual(result["deferred"], 2)
+        rows = self.db.query(models.SequenceEnrollment).all()
+        self.assertTrue(all(row.status == "active" and not row.attempts and not row.pending_ref for row in rows))
+        self.assertEqual(self.db.query(models.SendRecord).count(), 0)
+
+    def test_scoped_recovery_respects_its_hourly_budget_during_smtp_cooldown(self):
+        seq.queue_enrollments(self.db, self.campaign, ["a@example.com", "b@example.com"])
+        self.db.add_all([
+            models.Setting(key="send_transport", value="smtp"),
+            models.Setting(key="sequence_api_recovery_campaigns", value=self.campaign.slug),
+            models.Setting(key="sequence_smtp_quota_until", value=seq._iso(seq._now() + timedelta(hours=1))),
+        ])
+        self.db.commit()
+        with patch.object(seq, "API_RECOVERY_SENDS_PER_HOUR", 1), patch.object(seq, "_send_one", return_value="xid") as send:
+            first = seq.dispatch(self.db)
+            second = seq.dispatch(self.db)
+        self.assertEqual(seq._transport(self.db, self.campaign.slug), "api")
+        self.assertEqual(seq._transport(self.db, "different"), "smtp")
+        self.assertEqual(len(first["sent"]), 1)
+        self.assertEqual(len(second["sent"]), 0)
+        send.assert_called_once()
 
     def test_dispatch_window_follows_the_due_date_not_table_order(self):
         """A pass must look at the earliest due work, not an arbitrary 300 rows.

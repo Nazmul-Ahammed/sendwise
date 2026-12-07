@@ -61,6 +61,7 @@ MAX_ATTEMPTS = int(os.getenv("SEQUENCE_MAX_ATTEMPTS", "3"))
 # Account-wide hourly ceiling, kept below SendClean's own cap (observed at ~1000/hour on
 # this account) so a pass stops on our terms instead of being refused message by message.
 MAX_SENDS_PER_HOUR = int(os.getenv("SEQUENCE_MAX_SENDS_PER_HOUR", "900"))
+API_RECOVERY_SENDS_PER_HOUR = 200
 PUBLIC_BASE = os.getenv("PUBLIC_BASE_URL", "https://sendwise.ibos.agency").rstrip("/")
 # How long one engagement lookup may take. The provider's per-message endpoint is its
 # slowest and has been observed to hang rather than fail, so a dispatch that reads it for
@@ -465,14 +466,21 @@ def _smtp_send(db, message):
     return {"status": "queued", "message": "smtp"}
 
 
-def _transport(db):
+def _api_recovery_campaigns(db):
+    return {slug.strip() for slug in _setting_value(db, "sequence_api_recovery_campaigns", "").split(",")
+            if slug.strip()}
+
+
+def _transport(db, campaign_slug=None):
+    if campaign_slug and campaign_slug in _api_recovery_campaigns(db):
+        return "api"
     return str(_setting_value(db, "send_transport", "api")).strip().lower() or "api"
 
 
 def _send_one(db, campaign, row, email, token):
     """One SendClean call for one recipient, with its own tracking id."""
     creds = ep.credentials(db)
-    transport = _transport(db)
+    transport = _transport(db, campaign.slug)
     if transport != "smtp" and not (creds["owner_id"] and creds["token"]
                                     and creds["smtp_user_name"]):
         raise RuntimeError("SendClean owner ID, API token and SMTP username must all be configured")
@@ -845,7 +853,7 @@ def _sends_last_hour(db):
         return 0
 
 
-def dispatch(db, dry_run=False, limit=300):
+def dispatch(db, dry_run=False, limit=300, campaign_slugs=None):
     """Advance every enrollment whose next step is due."""
     now = _now()
     creds = ep.credentials(db)
@@ -858,8 +866,34 @@ def dispatch(db, dry_run=False, limit=300):
     # not-yet-due rows. Ordering by next_due_at (ISO-8601, so lexicographic ==
     # chronological) puts the oldest due work first; an empty date sorts first and is
     # parked by the safety check below instead of hiding.
-    rows = (db.query(models.SequenceEnrollment)
-            .filter(models.SequenceEnrollment.status == "active")
+    enrollment = models.SequenceEnrollment
+    provider = _transport(db)
+    recovery_campaigns = _api_recovery_campaigns(db) if provider == "smtp" else set()
+    cooldowns = {
+        transport: _parse(_setting_value(db, f"sequence_{transport}_quota_until"))
+        for transport in ({provider, "api"} if recovery_campaigns else {provider})
+    }
+    blocked_transports = {transport for transport, until in cooldowns.items() if until and until > now}
+    recovery_remaining = 0
+    if recovery_campaigns and not dry_run:
+        since = _iso(now - timedelta(hours=1))
+        record = models.SendRecord
+        recovery_remaining = API_RECOVERY_SENDS_PER_HOUR - db.query(record).filter(
+            record.status == "sent",
+            record.raw_json["api_recovery_accepted_at"].as_string() >= since,
+        ).count()
+        if recovery_remaining <= 0:
+            blocked_transports.add("api")
+
+    work = db.query(enrollment).filter(enrollment.status == "active")
+    if campaign_slugs is not None:
+        work = work.filter(enrollment.campaign_slug.in_(campaign_slugs))
+    if not dry_run:
+        if provider in blocked_transports:
+            work = work.filter(enrollment.campaign_slug.in_(recovery_campaigns))
+        if recovery_campaigns and "api" in blocked_transports:
+            work = work.filter(enrollment.campaign_slug.notin_(recovery_campaigns))
+    rows = (work
             .order_by(models.SequenceEnrollment.next_due_at.asc(),
                       models.SequenceEnrollment.id.asc())
             .limit(limit).all())
@@ -882,11 +916,15 @@ def dispatch(db, dry_run=False, limit=300):
                          f"{len(rows)} enrollment(s) stay due")}
 
     for enr in rows:
+        transport = "api" if enr.campaign_slug in recovery_campaigns else provider
+        if not dry_run and transport in blocked_transports:
+            deferred += 1
+            continue
         # A pass must not outlive the request waiting on it. When the budget is spent the
         # remaining enrollments keep their due date and the next tick picks them up, so
         # stopping early costs nothing and can never mark unsent work as done.
         if (_now() - started).total_seconds() > DISPATCH_BUDGET_SECONDS:
-            deferred = len(rows) - rows.index(enr)
+            deferred += len(rows) - rows.index(enr)
             plan.append({"note": f"time budget of {DISPATCH_BUDGET_SECONDS}s reached; "
                                  f"{deferred} enrollment(s) left due for the next tick"})
             break
@@ -894,7 +932,7 @@ def dispatch(db, dry_run=False, limit=300):
         # still accepting mail, so the remainder keeps a clean due date instead of being
         # marked failed for a limit that resets on its own.
         if not dry_run and len(sent) >= remaining_budget:
-            deferred = len(rows) - rows.index(enr)
+            deferred += len(rows) - rows.index(enr)
             plan.append({"note": f"hourly budget reached ({already + len(sent)}/"
                                  f"{MAX_SENDS_PER_HOUR} in 60 min); "
                                  f"{deferred} enrollment(s) left due for the next tick"})
@@ -1042,7 +1080,9 @@ def dispatch(db, dry_run=False, limit=300):
             # the authoritative answer to "did this address get E5?".
             ledger.record(db, campaign.slug, nxt, enr.email, x_unique_id=xid,
                           status="sent", batch=f"{campaign.slug}:{nxt}",
-                          sent_at=_iso(now), commit=False)
+                          sent_at=_iso(now), commit=False,
+                          raw={"api_recovery_accepted_at": _iso(_now())}
+                          if campaign.slug in recovery_campaigns else None)
             hist = json.loads(json.dumps(enr.history_json or []))
             hist.append({"ref": nxt, "sent_at": _iso(now), "x_unique_id": xid,
                          "from_ref": enr.current_ref, "opens": opens, "clicks": clicks,
@@ -1067,7 +1107,40 @@ def dispatch(db, dry_run=False, limit=300):
             # Commit per recipient, so a crash later in the batch cannot lose the
             # progress already made and re-send everyone.
             db.commit()
+            if campaign.slug in recovery_campaigns:
+                recovery_remaining -= 1
+                if recovery_remaining <= 0:
+                    blocked_transports.add("api")
         except Exception as exc:  # noqa: BLE001
+            message = str(exc).lower()
+            quota_rejected = "total limit reached" in message or "hourly limit reached" in message
+            api_unconfirmed = campaign.slug in recovery_campaigns and not quota_rejected
+            if quota_rejected or api_unconfirmed:
+                until = _iso(_now() + timedelta(hours=1))
+                key = f"sequence_{transport}_quota_until"
+                setting = db.query(models.Setting).filter_by(key=key).first()
+                if setting is None:
+                    db.add(models.Setting(key=key, value=until))
+                else:
+                    setting.value = until
+                if quota_rejected:
+                    enr.pending_ref = enr.pending_at = ""
+                    enr.next_due_at = until
+                    title = f"Sequence {transport.upper()} quota reached"
+                    detail = f"Provider rejected the send. Queue preserved; next check at {until}."
+                else:
+                    enr.status = "needs_review"
+                    parked.append("API recovery send was not confirmed; its claim was retained.")
+                    title = "Sequence API recovery paused"
+                    detail = f"One send needs review. Other queued sends are held until {until}."
+                db.add(models.Job(
+                    job_type="warning", title=title, detail=detail,
+                    status="done", created_at=_iso(_now()),
+                ))
+                db.commit()
+                blocked_transports.add(transport)
+                deferred += 1
+                continue
             _record_failure(db, enr, nxt, exc)
             ledger.record_failure(db, campaign.slug, nxt, enr.email, str(exc),
                                   batch=f"{campaign.slug}:{nxt}", commit=False)
