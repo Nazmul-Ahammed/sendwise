@@ -26,6 +26,7 @@ from . import models
 from . import open_signal
 from . import tracking
 from . import delivery_ledger as ledger
+from . import delivery_sync as dstat
 from .auth import create_token, hash_password, require_user, verify_password
 from .db import get_db, engine, stamp
 from .email_templates import branded_report_html, upsell_email, body_to_html
@@ -92,9 +93,6 @@ def _engagement_summary(db, c, prefetched=None):
 
     events = prefetched_events if prefetched_events is not None else (
         db.query(models.EngagementEvent).filter(models.EngagementEvent.campaign_slug == c.slug).all())
-    if not events:
-        return None
-
     # Two open counts, because they answer different questions:
     #   openers_any   - every pixel fetch, including a mail provider's image proxy.
     #                   This is the headline number on the Sends list.
@@ -119,54 +117,14 @@ def _engagement_summary(db, c, prefetched=None):
     def pct(n):
         return round(n / total * 100, 2) if total else 0.0
 
-    # Delivery is reported only when the provider has actually confirmed it. It is not
-    # inferred from "we sent it", because those are different claims and only one of them
-    # is true. When no confirmation has arrived the value stays None, and the column says
-    # so rather than showing a number nobody can stand behind.
-    delivered_to = {e for e in _emails_with(events, "delivered", machine=None)}
-
-    # What the provider actually said, pulled by delivery_sync. This is the number to
-    # trust for Delivered / Bounced: the webhook never arrived, so counting our own
-    # "we sent it" as delivery was the only alternative and it is not the same claim.
-    from . import delivery_sync as dstat
-    measured = (dstat.summary(db, c.slug) if delivery_rows is None else
-                dstat.summary(db, c.slug, rows=delivery_rows))
-    bounced_here = measured["bounced"]
-    if measured["measured"]:
-        delivered_to = delivered_to | {
-            r.email for r in
-            (delivery_rows if delivery_rows is not None else db.query(models.DeliveryStatus)
-             .filter(models.DeliveryStatus.campaign_slug == c.slug,
-                     models.DeliveryStatus.status == "delivered").all())
-            if r.email and r.status == "delivered"}
-
-
-    # Delivery confirmation is unreliable here: SendClean's webhook registers and answers
-    # the handshake but never posts a `delivered` event, and their message lookup returns
-    # data only intermittently (the same id answered "delivered" once, then empty).
-    # Leaving the column blank made the send look unmeasured, so when no confirmation has
-    # arrived we report what we DO know - the provider accepted these messages (250 queued)
-    # - and say so in `delivery_basis`. `delivery_confirmed` tells the two apart.
-    if measured["measured"]:
-        delivery_rate = pct(measured["delivered"])
-        delivery_basis = (f"provider message lookup - {measured['measured']} message(s) "
-                          f"checked, {bounced_here} bounced")
-        delivery_confirmed = True
-    elif delivered_to:
-        delivery_rate = pct(len(delivered_to))
-        delivery_basis = "provider delivery confirmations"
-        delivery_confirmed = True
-    else:
-        delivery_rate = pct(len(sent_index))
-        delivery_basis = ("accepted by the provider (250 queued); "
-                          "no delivery confirmation received")
-        delivery_confirmed = False
+    if delivery_rows is None:
+        delivery_rows = (db.query(models.DeliveryStatus)
+                         .filter(models.DeliveryStatus.campaign_slug == c.slug).all())
+    delivery = dstat.message_metrics(sent_index, delivery_rows, events)
 
     return {
         "sent": len(sent_index),
-        "delivered": len(delivered_to) or None,
-        "bounced": bounced_here,
-        "delivery_measured": measured["measured"],
+        **delivery,
         "recipients": total,
         "unique_openers": len(openers_any),
         "unique_openers_human": len(openers_human),
@@ -175,13 +133,10 @@ def _engagement_summary(db, c, prefetched=None):
         "open_rate": pct(len(openers_any)),
         "open_rate_human": pct(len(openers_human)),
         "click_rate": pct(len(clickers)),
-        "delivery_rate": delivery_rate,
-        "delivery_confirmed": delivery_confirmed,
         "computed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "own-tracker",
         "open_rate_basis": ("all pixel fetches, including provider proxy loads; "
                             "open_rate_human excludes proxy/scanner fetches"),
-        "delivery_basis": delivery_basis,
     }
 
 
@@ -194,14 +149,21 @@ def _campaign_rates(c, db=None, prefetched=None):
     writes them any more, which is why they read as empty.
     """
     summary = (c.delivery_json or {}).get("summary")
-    if summary:
-        return summary
-    live = _engagement_summary(db, c) if prefetched is None else _engagement_summary(db, c, prefetched)
+    live = _engagement_summary(db, c, prefetched)
     if live:
+        if summary:
+            for key in ("open_rate", "open_rate_human", "click_rate", "unique_openers",
+                        "unique_openers_human", "unique_clickers", "clicks",
+                        "proxy_only_openers", "open_rate_basis"):
+                if key in summary:
+                    live[key] = summary[key]
         return live
+    if summary:
+        # Historical aggregates without message IDs cannot substantiate delivery.
+        return {**summary, **dstat.delivery_metrics(int(summary.get("sent") or 0), 0, 0, 0)}
     if c.open_rate is not None or c.click_rate is not None or c.delivery_rate is not None:
         return {
-            "open_rate": c.open_rate, "click_rate": c.click_rate, "delivery_rate": c.delivery_rate,
+            "open_rate": c.open_rate, "click_rate": c.click_rate, "delivery_rate": None,
             "sent": None, "delivered": None, "unique_openers": None, "unique_clickers": None,
             "clicks": None, "computed_at": "", "source": "legacy",
         }
@@ -361,17 +323,10 @@ def _sequence_dict(s: models.Sequence):
 
 # ---------- dashboard ----------
 def _delivery_totals(db):
-    """Roll up every send that has a SendClean delivery summary.
-
-    These numbers come from real per-recipient SendClean tracking, not the
-    Mailchimp-era rate columns (which nothing writes any more).
-    """
-    sent = delivered = openers = clickers = clicks = campaigns = 0
-    recipients = 0
-    proxy_only = 0
+    """Roll up message outcomes and recipient engagement across campaigns."""
+    sent = delivered = bounced = pending = openers = clickers = clicks = campaigns = 0
+    recipients = proxy_only = 0
     latest = ""
-    delivered_known = False
-    confirmed_sent = 0
     for c in db.query(models.Campaign).all():
         # `_campaign_rates` prefers the provider summary but falls back to this app's own
         # tracker - the live source, since the provider's lookup is unreliable. Reading
@@ -383,10 +338,9 @@ def _delivery_totals(db):
         campaigns += 1
         sent += int(s.get("sent") or 0)
         recipients += int(s.get("recipients") or s.get("sent") or 0)
-        if s.get("delivered") is not None:
-            delivered += int(s.get("delivered") or 0)
-            confirmed_sent += int(s.get("sent") or 0)
-            delivered_known = True
+        delivered += int(s.get("delivered") or 0)
+        bounced += int(s.get("bounced") or 0)
+        pending += int(s.get("delivery_pending") or 0)
         openers += int(s.get("unique_openers") or 0)
         clickers += int(s.get("unique_clickers") or 0)
         clicks += int(s.get("clicks") or 0)
@@ -403,17 +357,11 @@ def _delivery_totals(db):
     base = recipients or None
     return {
         "campaigns": campaigns, "sent": sent, "recipients": recipients,
-        "delivered": delivered if delivered_known else None,
+        **dstat.delivery_metrics(sent, delivered, bounced, pending),
         "unique_openers": openers, "unique_clickers": clickers, "clicks": clicks,
         "proxy_only_openers": proxy_only,
-        # A rate is only reported when its data exists. Delivery divides by the sends the
-        # provider ACTUALLY confirmed (not every send - most have no confirmation yet), so
-        # a partly-confirmed set cannot read as a 0.5% delivery failure. Bounce needs a
-        # real bounce figure; "sent minus confirmed" is not a bounce, so it stays unknown.
-        "delivery_rate": pct(delivered, confirmed_sent) if delivered_known and confirmed_sent else None,
         "open_rate": pct(openers, base),
         "click_rate": pct(clickers, base),
-        "bounce_rate": None,
         "updated_at": latest or None,
     }
 
@@ -443,12 +391,13 @@ def _refresh_campaign_summary(db, c, creds):
         rows = list(pool.map(look, recipients))
 
     total = len(recipients)
-    opened = not_delivered = clickers = clicks = 0
+    opened = clickers = clicks = 0
+    delivered = bounced = pending = 0
     proxy_only = machine_opens = 0
     for row in rows:
         if not row:
             continue
-        status = row.get("status", "")
+        status = dstat._normalise(row.get("status"))
         # Count people, not pixel fetches. `open` includes the mail provider's own
         # image proxy caching the tracking pixel on delivery.
         eng = open_signal.engagement(row)
@@ -457,28 +406,28 @@ def _refresh_campaign_summary(db, c, creds):
         machine_opens += eng["machine_opens"]
         if clk > 0:
             clickers += 1
-        if status not in ("delivered", "queued", ""):
-            not_delivered += 1
-        elif eng["human_opens"] > 0:
+        delivered += status == "delivered"
+        bounced += status in dstat.BOUNCES
+        pending += status == "queued"
+        if status in dstat.BOUNCES:
+            continue
+        if eng["human_opens"] > 0:
             opened += 1
         elif eng["raw_opens"] > 0:
             # SendClean reports opens, but every one was a machine. Held apart so it
             # cannot inflate the open rate, and reported so it stays visible.
             proxy_only += 1
 
-    delivered = total - not_delivered
-
     def pct(n, d):
         return round(n / d * 100, 2) if d else 0.0
 
     rates = {
-        "sent": total, "delivered": delivered,
+        "sent": total, **dstat.delivery_metrics(total, delivered, bounced, pending),
         "unique_openers": opened, "unique_clickers": clickers, "clicks": clicks,
         "proxy_only_openers": proxy_only,
         "machine_opens_ignored": machine_opens,
         "open_rate": pct(opened, total),
         "click_rate": pct(clickers, total),
-        "delivery_rate": pct(delivered, total),
         "computed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "sendclean",
         "open_rate_basis": "human opens only; proxy/scanner pixel fetches excluded",
@@ -598,11 +547,28 @@ def _sends_by_day(db, days=7):
     return [{"day": k[5:], "value": v} for k, v in buckets.items()]
 
 
+def _delivery_kpi(totals, *, bounce=False):
+    key, label, target = ("bounce", "Bounce rate", 2.0) if bounce else (
+        "delivery", "Delivery rate", 95.0)
+    kpi = _rate_kpi(label, totals[f"{key}_rate"], target, key, lower_is_better=bounce)
+    resolved = totals["delivery_resolved"]
+    count = totals["bounced" if bounce else "delivered"]
+    sub = (f"{count:,} {'bounced' if bounce else 'delivered'} of {resolved:,} confirmed outcomes"
+           if resolved else "Awaiting provider outcomes")
+    if not bounce:
+        sub += (f" · {totals['delivery_pending']:,} pending"
+                f" · {totals['delivery_unknown']:,} unknown")
+    if resolved < totals["sent"]:
+        kpi["status"] = "info" if resolved else "pending"
+    kpi["sub"] = sub
+    return kpi
+
+
 @router.get("/dashboard", dependencies=[Depends(require_user)])
 def dashboard(db: Session = Depends(get_db)):
     totals = _delivery_totals(db)
     kpis = [
-        _rate_kpi("Delivery rate", totals["delivery_rate"], 95.0, "delivery"),
+        _delivery_kpi(totals),
         # Deliberately NOT graded. An open is a pixel fetch, and a machine can fetch it;
         # `_delivery_totals` already drops the proxies we can prove, so what remains is a
         # ceiling rather than a measurement. Grading a ceiling would assert a precision
@@ -616,7 +582,7 @@ def dashboard(db: Session = Depends(get_db)):
             "icon": "open",
         },
         _rate_kpi("Unique clicks", totals["click_rate"], 1.3, "clicks"),
-        _rate_kpi("Bounce rate", totals["bounce_rate"], 2.0, "bounce", lower_is_better=True),
+        _delivery_kpi(totals, bounce=True),
         {
             "label": "Emails sent", "value": f"{totals['sent']:,}",
             "sub": f"{totals['campaigns']} send(s) tracked", "icon": "unsub",
@@ -776,7 +742,7 @@ def sends_list_metrics(slugs: str = "", db: Session = Depends(get_db)):
     rows = (db.query(c).options(load_only(c.slug, c.delivery_json, c.open_rate,
                                          c.click_rate, c.delivery_rate))
             .filter(c.slug.in_(keys)).all())
-    tracking_slugs = [row.slug for row in rows if not (row.delivery_json or {}).get("summary")]
+    tracking_slugs = [row.slug for row in rows]
 
     def by_slug(query, slug_col):
         grouped = defaultdict(list)
@@ -786,9 +752,10 @@ def sends_list_metrics(slugs: str = "", db: Session = Depends(get_db)):
 
     e, event, delivery = models.SequenceEnrollment, models.EngagementEvent, models.DeliveryStatus
     enrollments = by_slug(db.query(e.campaign_slug, e.email, e.history_json), e.campaign_slug)
-    events = by_slug(db.query(event.campaign_slug, event.email, event.event_type, event.is_machine),
+    events = by_slug(db.query(event.campaign_slug, event.email, event.event_type, event.is_machine,
+                         event.x_unique_id),
                      event.campaign_slug)
-    deliveries = by_slug(db.query(delivery.campaign_slug, delivery.email, delivery.status, delivery.checked_at),
+    deliveries = by_slug(db.query(delivery.campaign_slug, delivery.x_unique_id, delivery.email, delivery.status, delivery.checked_at),
                          delivery.campaign_slug)
     return {row.slug: _campaign_rates(row, db, (enrollments[row.slug], events[row.slug], deliveries[row.slug]))
             for row in rows}
@@ -1253,6 +1220,7 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
         looked = [(r, None) for r in recipients]
 
     opened, not_opened, not_delivered, unknown, prefetch_only = [], [], [], [], []
+    delivered_count = pending = 0
     for entry, row in looked:
         item = {"email": entry["email"], "x_unique_id": entry["x_unique_id"]}
         if not row or row.get("__error"):
@@ -1261,7 +1229,12 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
                 item["error"] = row["__error"]
             unknown.append(item)
             continue
-        item["status"] = row.get("status", "")
+        item["status"] = dstat._normalise(row.get("status"))
+        delivered_count += item["status"] == "delivered"
+        pending += item["status"] == "queued"
+        if item["status"] not in (*dstat.FINAL, "queued"):
+            unknown.append(item)
+            continue
         # `opens` is the HUMAN count. The raw provider count and the machine count are
         # carried alongside so the reason a recipient sits here stays inspectable.
         eng = open_signal.engagement(row)
@@ -1271,7 +1244,7 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
         item["clicks"] = eng["clicks"]
         item["last_open_ip"] = ((row.get("openData") or {}).get("ip") or [None])[-1]
         item["last_open_ua"] = ((row.get("openData") or {}).get("ua") or [None])[-1]
-        if item["status"] not in ("delivered", "queued", ""):
+        if item["status"] in dstat.BOUNCES:
             not_delivered.append(item)
         elif item["opens"] > 0:
             opened.append(item)
@@ -1283,7 +1256,6 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
             not_opened.append(item)
 
     total = len(recipients)
-    delivered_count = total - len(not_delivered)
     human_openers = len(opened)
     # Headline = every person whose pixel fired, proxy or not, so this matches the
     # Sends list and the Engagement tab. The strict count travels beside it.
@@ -1296,7 +1268,7 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
     machine_opens = sum(i.get("machine_opens", 0) for i in engaged)
     rates = {
         "sent": total,
-        "delivered": delivered_count,
+        **dstat.delivery_metrics(total, delivered_count, len(not_delivered), pending),
         "unique_openers": all_openers,
         "unique_openers_human": human_openers,
         "unique_clickers": unique_clickers,
@@ -1306,7 +1278,6 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
         "open_rate": round(all_openers / total * 100, 2) if total else 0.0,
         "open_rate_human": round(human_openers / total * 100, 2) if total else 0.0,
         "click_rate": round(unique_clickers / total * 100, 2) if total else 0.0,
-        "delivery_rate": round(delivered_count / total * 100, 2) if total else 0.0,
         "computed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "sendclean",
         "open_rate_basis": ("all pixel fetches, including provider proxy loads; "
@@ -1321,8 +1292,7 @@ def campaign_delivery_report(slug: str, refresh: int = 1, db: Session = Depends(
         c.open_rate = rates["open_rate"]
     if rates["click_rate"]:
         c.click_rate = rates["click_rate"]
-    if rates["delivery_rate"]:
-        c.delivery_rate = rates["delivery_rate"]
+    c.delivery_rate = rates["delivery_rate"]
     if not c.launched_at:
         c.launched_at = delivery.get("sent_at", "")
     db.commit()
@@ -2425,10 +2395,9 @@ def _campaign_send_index(db, campaign, enrollments=None):
             if isinstance(step, dict) and step.get("x_unique_id"):
                 index[str(step["x_unique_id"])] = ((e.email or "").lower(),
                                                    str(step.get("ref") or "").upper())
-    if not index:
-        for r in ((campaign.delivery_json or {}).get("recipients") or []):
-            if r.get("x_unique_id"):
-                index[str(r["x_unique_id"])] = (str(r.get("email") or "").lower(), "")
+    for r in ((campaign.delivery_json or {}).get("recipients") or []):
+        if r.get("x_unique_id"):
+            index.setdefault(str(r["x_unique_id"]), (str(r.get("email") or "").lower(), "E1"))
     return index
 
 
@@ -3907,10 +3876,11 @@ def _report_metrics(db, live=None):
         "unique_openers": int(live.get("unique_openers") or 0),
         "unique_clicks": int(live.get("unique_clickers") or 0),
         "clicks": int(live.get("clicks") or 0),
-        "delivery_rate": live.get("delivery_rate") or 0.0,
+        "delivery_rate": live.get("delivery_rate"),
+        "delivery_resolved": live["delivery_resolved"],
         "open_rate": live.get("open_rate") or 0.0,
         "click_rate": live.get("click_rate") or 0.0,
-        "bounce_rate": live.get("bounce_rate") or 0.0,
+        "bounce_rate": live.get("bounce_rate"),
         "unsubscribe": rate(reasons.get("unsubscribe", 0)),
         "complaint": rate(reasons.get("complaint", 0)),
         "unsubscribed_addresses": reasons.get("unsubscribe", 0),
@@ -3949,6 +3919,11 @@ def _report_thresholds(metrics, settings):
         it, and a little under is a warning. Reading this the other way round flagged a
         100% delivery rate as "warn", which is exactly backwards.
         """
+        if value is None:
+            return {"label": label, "value": "-", "limit": "", "status": "pending"}
+        if label in ("Delivery rate", "Bounce rate") and metrics.get("delivery_resolved", metrics["sent"]) < metrics["sent"]:
+            return {"label": label, "value": f"{value}%", "limit": "Confirmed outcomes only",
+                    "status": "info"}
         if lower_is_better:
             status = "pass" if value <= limit else ("warn" if value <= limit * 1.1 else "fail")
         else:

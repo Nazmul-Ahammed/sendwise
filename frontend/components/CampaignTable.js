@@ -189,11 +189,7 @@ export default function CampaignTable({ campaigns, onChanged }) {
                   </td>
                   <td
                     className="mono num-cell"
-                    title={
-                      r.delivery_rate === null || r.delivery_rate === undefined
-                        ? "No delivery confirmation has arrived from the provider. The mail was handed over successfully, but only the provider can confirm it arrived, and its end point is currently not responding."
-                        : "Confirmed by the provider."
-                    }
+                    title={r.delivery_basis || "Awaiting provider outcomes"}
                   >
                     {r.delivery_rate === null || r.delivery_rate === undefined
                       ? <span style={{ color: "var(--ink-4)" }}>not confirmed</span>
@@ -202,7 +198,7 @@ export default function CampaignTable({ campaigns, onChanged }) {
                           <b>{pct(r.delivery_rate)}</b>
                           {r.delivered !== null && r.delivered !== undefined ? (
                             <div style={{ fontSize: 11, color: "var(--ink-3)", fontWeight: 400 }}>
-                              {r.delivered} delivered
+                              {r.delivered} delivered · {r.delivery_resolved}/{r.sent} confirmed
                             </div>
                           ) : null}
                         </>

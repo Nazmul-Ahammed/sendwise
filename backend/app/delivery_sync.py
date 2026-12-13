@@ -76,12 +76,51 @@ def _pairs(db, campaign):
     return out
 
 
-def _already_final(db, xids):
-    if not xids:
-        return set()
-    rows = (db.query(models.DeliveryStatus.x_unique_id)
-            .filter(models.DeliveryStatus.x_unique_id.in_(list(xids))).all())
-    return {r[0] for r in rows}
+def delivery_metrics(sent, delivered, bounced, pending):
+    resolved = delivered + bounced
+
+    def pct(count):
+        return round(100 * count / resolved, 2) if resolved else None
+
+    return {
+        "delivered": delivered, "bounced": bounced, "delivery_pending": pending,
+        "delivery_unknown": sent - resolved - pending, "delivery_resolved": resolved,
+        "delivery_rate": pct(delivered), "bounce_rate": pct(bounced),
+        "delivery_confirmed": bool(resolved),
+        "delivery_basis": f"{resolved:,} of {sent:,} messages have confirmed outcomes",
+    }
+
+
+def message_metrics(sent_index, rows, events):
+    # Terminal outcomes take priority over pending snapshots and repeated events.
+    statuses = {}
+    single_message = {}
+    for xid, (email, _ref) in sent_index.items():
+        if email:
+            single_message[email] = xid if email not in single_message else None
+
+    def message_id(record):
+        return record.x_unique_id or single_message.get((record.email or "").strip().lower())
+
+    for row in sorted(rows, key=lambda row: row.checked_at or ""):
+        xid = message_id(row)
+        if xid in sent_index:
+            status = _normalise(row.status)
+            if status in FINAL or statuses.get(xid) not in FINAL:
+                statuses[xid] = status
+    for event in events:
+        if event.event_type not in FINAL and event.event_type not in ("delivery", "bounce"):
+            continue
+        status = _normalise(event.event_type)
+        if event.event_type == "bounce":
+            status = "hard_bounce"
+        xid = message_id(event)
+        if xid in sent_index and statuses.get(xid) not in FINAL:
+            statuses[xid] = status
+    values = list(statuses.values())
+    return delivery_metrics(len(sent_index), values.count("delivered"),
+                            sum(values.count(status) for status in BOUNCES),
+                            values.count("queued"))
 
 
 def _upsert(db, xid, campaign_slug, ref, email, status, raw):
@@ -90,10 +129,13 @@ def _upsert(db, xid, campaign_slug, ref, email, status, raw):
     if row is None:
         row = models.DeliveryStatus(x_unique_id=xid, campaign_slug=campaign_slug)
         db.add(row)
+    if row.status in FINAL and status not in FINAL:
+        return row
     row.campaign_slug = campaign_slug
     row.ref = ref or row.ref or ""
     row.email = email or row.email or ""
-    row.status = status
+    if status in (*FINAL, "queued") or row.status != "queued":
+        row.status = status
     row.raw_status = str(raw or "")[:120]
     row.checked_at = _now()
     return row
@@ -129,19 +171,25 @@ def sync(db, campaign=None, budget=DEFAULT_BUDGET, refresh=False, dry_run=False)
 
     campaigns = [campaign] if campaign else (
         db.query(models.Campaign)
-        .filter(models.Campaign.status.in_(("live", "sending", "paused")))
         .order_by(models.Campaign.id.desc()).all())
 
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat(timespec="seconds")
     targets = []
     for c in campaigns:
-        pairs = _pairs(db, c)
-        if not refresh:
-            done = _already_final(db, [p[0] for p in pairs])
-            pairs = [p for p in pairs if p[0] not in done]
-        for xid, email, ref in pairs:
-            targets.append((c.slug, xid, email, ref))
+        previous = {
+            row.x_unique_id: row for row in db.query(models.DeliveryStatus)
+            .filter(models.DeliveryStatus.campaign_slug == c.slug)
+            .order_by(models.DeliveryStatus.checked_at)
+        }
+        for xid, email, ref in _pairs(db, c):
+            row = previous.get(xid)
+            checked = (row.checked_at or "") if row else ""
+            if not refresh and row and (row.status in FINAL or checked > cutoff):
+                continue
+            targets.append((checked, c.slug, xid, email, ref))
     untracked = len(targets)
-    targets = targets[:max(1, int(budget))]
+    targets.sort(key=lambda target: target[0])
+    targets = [target[1:] for target in targets[:max(1, int(budget))]]
 
     def ask(item):
         slug, xid, email, ref = item
@@ -171,13 +219,17 @@ def sync(db, campaign=None, budget=DEFAULT_BUDGET, refresh=False, dry_run=False)
                 slug, xid, email, ref = item
                 if raw_status is None:
                     counts["errors"] += 1
-                    continue
                 status = _normalise(raw_status)
                 counts["checked"] += 1
                 counts[status] = counts.get(status, 0) + 1
                 if dry_run:
                     continue
+                previous_status = (db.query(models.DeliveryStatus.status)
+                                   .filter(models.DeliveryStatus.x_unique_id == xid)
+                                   .order_by(models.DeliveryStatus.checked_at.desc()).first())
                 _upsert(db, xid, slug, ref, email, status, raw_status)
+                if previous_status and previous_status[0] == status:
+                    continue
                 if status == "hard_bounce":
                     _suppress_for_bounce(db, email, "hard_bounce")
                     counts["suppressed"] += 1
