@@ -105,7 +105,7 @@ def _ensure_columns():
         "ALTER TABLE backups ADD COLUMN IF NOT EXISTS file_path VARCHAR DEFAULT ''",
     )
 
-    for stmt in statements:
+    for stmt in statements if engine.dialect.name == "postgresql" else ():
         try:
             with engine.begin() as conn:
                 conn.execute(text(stmt))
@@ -203,7 +203,8 @@ def _seed_membership_tags():
         _miglog.getLogger("sendwise").warning("Tag migration skipped: %s", _exc)
 
 
-_seed_membership_tags()
+if engine.dialect.name == "postgresql":
+    _seed_membership_tags()
 
 
 def _seed_audience_tags():
@@ -234,7 +235,8 @@ def _seed_audience_tags():
         _miglog.getLogger("sendwise").warning("Tag registry seed skipped: %s", _exc)
 
 
-_seed_audience_tags()
+if engine.dialect.name == "postgresql":
+    _seed_audience_tags()
 
 
 def _backfill_campaign_sequence_slug():
@@ -269,7 +271,8 @@ def _backfill_campaign_sequence_slug():
         _miglog.getLogger("sendwise").warning("Sequence link backfill skipped: %s", _exc)
 
 
-_backfill_campaign_sequence_slug()
+if engine.dialect.name == "postgresql":
+    _backfill_campaign_sequence_slug()
 
 
 def _soft_delete_columns_ready():
@@ -279,16 +282,14 @@ def _soft_delete_columns_ready():
     against a table that is missing the column would break the whole API. Verify
     first; if the migration did not land, run without the guard rather than fail.
     """
-    from sqlalchemy import text
+    from sqlalchemy import inspect
+
     try:
-        with engine.begin() as conn:
-            found = conn.execute(text(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE column_name = 'deleted_at' "
-                "AND table_name IN ('contacts','audiences','campaigns','sequences')"
-            )).scalar()
-        return int(found or 0) == 4
-    except Exception:  # noqa: BLE001 - a non-Postgres or locked DB simply skips the guard
+        tables = ("contacts", "audiences", "campaigns", "sequences")
+        inspector = inspect(engine)
+        return all(any(column["name"] == "deleted_at" for column in inspector.get_columns(table))
+                   for table in tables)
+    except Exception:  # noqa: BLE001 - a locked DB may not expose its schema
         return False
 
 

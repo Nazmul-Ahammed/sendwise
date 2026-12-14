@@ -19,3 +19,5 @@ urllib3<2
 # container at all, and tests that cannot run stop being run. That is how the
 # image-proxy open bug reached production unnoticed.
 pytest>=8.0
+
+bleach[css]>=6.2,<7

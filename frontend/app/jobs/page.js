@@ -1,6 +1,8 @@
 "use client";
 
+import { RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
+import LoadingState from "../../components/LoadingState";
 import AppShell from "../../components/AppShell";
 import JobFeed from "../../components/JobFeed";
 import { api } from "../../lib/api";
@@ -32,12 +34,12 @@ export default function JobsPage() {
           <h1>Jobs & Activity</h1>
         </div>
         <div className="top-actions">
-          <button className="btn btn-secondary" onClick={load}>Refresh</button>
+          <button className="btn btn-secondary" onClick={load}><RefreshCw size={16} aria-hidden="true" /> Refresh</button>
         </div>
       </div>
 
       {error && <div className="note n-warn">⚠ {error}</div>}
-      {!jobs && !error && <div className="loading"><span className="spinner" /> Loading activity…</div>}
+      {!jobs && !error && <LoadingState label="Loading activity…" />}
 
       {jobs && (
         <div className="grid two-col">

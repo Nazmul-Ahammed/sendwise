@@ -1,6 +1,8 @@
 "use client";
 
+import { Download } from "lucide-react";
 import { useEffect, useState } from "react";
+import LoadingState from "../../components/LoadingState";
 import AppShell from "../../components/AppShell";
 import ThresholdTable from "../../components/ThresholdTable";
 import RefreshRatesButton from "../../components/RefreshRatesButton";
@@ -23,6 +25,7 @@ export default function ReportsPage() {
   const stagePager = usePager(data?.stage_performance?.rows || [], 25);
 
   function load() {
+    setError("");
     return api.reports()
       .then((d) => {
         setData(d);
@@ -146,7 +149,7 @@ export default function ReportsPage() {
         </div>
         <div className="top-actions">
           <RefreshRatesButton updatedAt={data?.rates_updated_at} onDone={load} />
-          <button className="btn btn-secondary" onClick={exportCsv} disabled={!data}>Export CSV</button>
+          <button className="btn btn-secondary" onClick={exportCsv} disabled={!data}><Download size={16} aria-hidden="true" /> Export CSV</button>
           <button className="btn btn-primary" onClick={sendNow} disabled={busy}>{busy ? "Sending…" : "Send Report Now"}</button>
         </div>
       </div>
@@ -154,7 +157,7 @@ export default function ReportsPage() {
       <DatedCampaignEngagement recipients={data?.recipients} />
       {error && <div className="note n-warn">⚠ {error}</div>}
       {flash && <div className="note n-success">✓ {flash}</div>}
-      {!data && !error && <div className="loading"><span className="spinner" /> Loading report…</div>}
+      {!data && !error && <LoadingState label="Loading report…" />}
 
       {data && (
         <>

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, Fragment } from "react";
+import { Activity, GitBranch, Mail, Pencil, Play, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { StatusBadge } from "./Badge";
 import TagSelect from "./TagSelect";
@@ -118,11 +119,11 @@ export default function CampaignTable({ campaigns, onChanged }) {
   return (
     <>
       {error && <div className="note n-warn" style={{ margin: "0 18px 10px" }}>⚠ {error}</div>}
-      <div className="table-wrap">
+      <div className="table-wrap" role="region" aria-label="Send results" tabIndex={0}>
       <table className="t">
         <thead>
           <tr>
-            <th>Send</th><th>Type</th><th>Status</th>
+            <th scope="col">Send</th><th>Type</th><th>Status</th>
             <th className="num-cell" title="Every image load, the way Mailchimp counts an open. A mail provider preloading the image counts too, so a mailbox can show 1 even if nobody read it. Clicks are the dependable signal.">
               Opens
             </th>
@@ -145,7 +146,8 @@ export default function CampaignTable({ campaigns, onChanged }) {
               <Fragment key={c.slug}>
                 <tr>
                   <td>
-                    <Link href={`/campaigns/${c.slug}`}>
+                    <Link className="row-identity" href={`/campaigns/${c.slug}`}>
+                      <span className="row-icon">{isJourney ? <GitBranch size={15} aria-hidden="true" /> : <Mail size={15} aria-hidden="true" />}</span>
                       <div className="cell-title">
                         <b>{c.title}</b>
                         <span className="mono">
@@ -155,7 +157,9 @@ export default function CampaignTable({ campaigns, onChanged }) {
                             + (enrollment.failed ? ` · ${enrollment.failed} failed` : "")
                           ) : (
                             `${c.audience_count ?? "-"} recipients · ${c.delivery?.sent_count ?? 0} tracked`
-                            + (c.provider_message_id ? ` · ${c.provider_message_id}` : " · not sent yet")
+                            + (c.provider_message_id || c.delivery?.sent_count
+                              ? ""
+                              : ["sent", "exited", "live"].includes(c.status) ? " · send history unavailable" : " · not sent yet")
                           )}
                         </span>
                       </div>
@@ -171,7 +175,7 @@ export default function CampaignTable({ campaigns, onChanged }) {
                     )}
                   </td>
                   <td><StatusBadge status={c.status} /></td>
-                  <td className="mono num-cell">
+                  <td className="metric-cell num-cell">
                     <b>{pct(r.open_rate)}</b>
                     {r.unique_openers !== null && r.unique_openers !== undefined ? (
                       <div style={{ fontSize: 11, color: "var(--ink-3)", fontWeight: 400 }}>
@@ -179,7 +183,7 @@ export default function CampaignTable({ campaigns, onChanged }) {
                       </div>
                     ) : null}
                   </td>
-                  <td className="mono num-cell">
+                  <td className="metric-cell num-cell">
                     <b>{pct(r.click_rate)}</b>
                     {r.unique_clickers !== null && r.unique_clickers !== undefined ? (
                       <div style={{ fontSize: 11, color: "var(--ink-3)", fontWeight: 400 }}>
@@ -188,7 +192,7 @@ export default function CampaignTable({ campaigns, onChanged }) {
                     ) : null}
                   </td>
                   <td
-                    className="mono num-cell"
+                    className="metric-cell num-cell"
                     title={r.delivery_basis || "Awaiting provider outcomes"}
                   >
                     {r.delivery_rate === null || r.delivery_rate === undefined
@@ -208,29 +212,29 @@ export default function CampaignTable({ campaigns, onChanged }) {
                     <div className="actions-cell">
                     {canStart ? (
                       <button
-                        className="btn btn-primary btn-sm"
+                        className="btn btn-primary btn-sm row-action"
                         disabled={busy === c.slug}
                         onClick={() => openStart(c.slug)}
                       >
-                        ▶ Start journey
+                        <Play size={14} aria-hidden="true" /> Start journey
                       </button>
                     ) : null}
                     {running ? (
-                      <Link className="btn btn-secondary btn-sm"
+                      <Link className="btn btn-secondary btn-sm row-action"
                         href={`/sequences/${c.sequence_slug || "ibos-9-email-branch-framework"}`}>
-                        Activity
+                        <Activity size={14} aria-hidden="true" /> Activity
                       </Link>
                     ) : null}
-                    <Link className="btn btn-secondary btn-sm" href={`/campaigns/${c.slug}?tab=emails`}>
-                      Edit
+                    <Link className="btn btn-secondary btn-sm row-action" href={`/campaigns/${c.slug}?tab=emails`}>
+                      <Pencil size={14} aria-hidden="true" /> Edit
                     </Link>
                     <button
-                      className="btn btn-danger btn-sm"
+                      className="btn btn-ghost btn-sm row-action row-trash"
                       disabled={busy === c.slug}
                       onClick={() => remove(c)}
                       title="Move this send to Trash"
                     >
-                      {busy === c.slug ? "Moving…" : "Trash"}
+                      <Trash2 size={14} aria-hidden="true" /> {busy === c.slug ? "Moving…" : "Trash"}
                     </button>
                     </div>
                   </td>

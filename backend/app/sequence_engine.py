@@ -489,16 +489,21 @@ def _send_one(db, campaign, row, email, token):
     forced_cta = locked_cta_url(
         campaign.product, campaign.title or campaign.slug, row.get("ref") or "E1",
     )
-    html = body_to_html(
-        row.get("body") or "",
-        product=product_key(campaign.product),
-        cta_url=forced_cta or row.get("cta_url") or "",
-        cta_text=row.get("cta_label") or "",
-        headline=row.get("subject") or campaign.title or "",
-        unsubscribe_url=unsubscribe_url(token),
-        force_cta_url=forced_cta,
-        signer_name=campaign.sender_name or "",
-    )
+    if row.get("custom_html"):
+        from .custom_email import render
+        html = render(campaign, row, unsubscribe_url(token))
+    else:
+        html = body_to_html(
+            row.get("body") or "",
+            product=product_key(campaign.product),
+            cta_url=forced_cta or row.get("cta_url") or "",
+            cta_text=row.get("cta_label") or "",
+            headline=row.get("subject") or campaign.title or "",
+            unsubscribe_url=unsubscribe_url(token),
+            force_cta_url=forced_cta,
+            signer_name=campaign.sender_name or "",
+            language=(campaign.audience_options or {}).get("email_language", ""),
+        )
     # Our own pixel and click redirects. The provider's tracking is switched off below:
     # it cannot be read back (their message lookup hangs and their webhook never
     # delivers), so leaving it on would only produce a second, unreadable set of numbers.

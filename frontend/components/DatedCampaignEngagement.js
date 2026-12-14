@@ -1,5 +1,6 @@
 "use client";
 
+import { CalendarRange, Columns3, Download, ListFilter, Mail } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 
@@ -208,7 +209,7 @@ export default function DatedCampaignEngagement({ recipients }) {
           </label>
         ))}
         <button className="btn btn-primary" type="submit" disabled={!today || loading || sending}>
-          {loading ? "Generating…" : "Generate report"}
+          <CalendarRange size={16} aria-hidden="true" /> {loading ? "Generating…" : "Generate report"}
         </button>
       </form>
       {error && <div className="note n-warn" role="alert">{error}</div>}
@@ -225,17 +226,17 @@ export default function DatedCampaignEngagement({ recipients }) {
           <div className="dated-toolbar">
             <div>
               <button className="btn" type="button" aria-expanded={panel === "rows"} disabled={sending}
-                onClick={() => setPanel(panel === "rows" ? "" : "rows")}>Rows</button>
+                onClick={() => setPanel(panel === "rows" ? "" : "rows")}><ListFilter size={14} aria-hidden="true" /> Rows</button>
               <button className="btn" type="button" aria-expanded={panel === "columns"} disabled={sending}
-                onClick={() => setPanel(panel === "columns" ? "" : "columns")}>Columns</button>
+                onClick={() => setPanel(panel === "columns" ? "" : "columns")}><Columns3 size={14} aria-hidden="true" /> Columns</button>
               <span className="hint">{rowCount} selected rows · {visibleColumns.length} columns</span>
             </div>
             <div>
-              <button className="btn" type="button" onClick={exportCsv} disabled={!rowCount || loading}>Export CSV</button>
+              <button className="btn" type="button" onClick={exportCsv} disabled={!rowCount || loading}><Download size={15} aria-hidden="true" /> Export CSV</button>
               <button className="btn btn-primary" type="button" aria-expanded={panel === "email"}
                 disabled={!rowCount || loading || sending}
                 onClick={() => { setPanel(panel === "email" ? "" : "email"); setEmailResult(null); }}>
-                Email report
+                <Mail size={15} aria-hidden="true" /> Email report
               </button>
             </div>
           </div>

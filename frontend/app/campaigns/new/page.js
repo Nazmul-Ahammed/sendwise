@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import CustomEmailEditor from "../../../components/CustomEmailEditor";
 import AppShell from "../../../components/AppShell";
 import TagSelect from "../../../components/TagSelect";
 import RecipientPreview from "../../../components/RecipientPreview";
@@ -45,6 +46,7 @@ export default function NewCampaignPage() {
     product: "Turbo Add-ons",
     offer: "",
     sender_name: "Himel from Turbo Add-ons",
+    email_language: "en",
     sender_email: "hello@turbo-addons.com",
   });
   const [emailCopy, setEmailCopy] = useState({});
@@ -134,11 +136,11 @@ export default function NewCampaignPage() {
   }, [drafting]);
 
   /** Retry once on a transient/5xx failure; a 4xx (bad request) is reported immediately. */
-  async function generateWithRetry(slug, tries = 2) {
+  async function generateWithRetry(slug, overwrite, tries = 2) {
     let lastErr;
     for (let i = 0; i < tries; i += 1) {
       try {
-        return await api.generateCopy(slug);
+        return await api.generateCopy(slug, { overwrite, language: form.email_language });
       } catch (e) {
         lastErr = e;
         if (e.status && e.status < 500) throw e;
@@ -230,7 +232,7 @@ export default function NewCampaignPage() {
       if (keys.length) {
         c.emails = c.emails.map((e) => {
           const cp = emailCopy[e.ref || "E1"] || {};
-          return { ...e, subject: cp.subject ?? e.subject, preview_text: cp.preview ?? e.preview_text, body: cp.body ?? e.body };
+          return { ...e, subject: cp.subject ?? e.subject, preview_text: cp.preview ?? e.preview_text, body: cp.body ?? e.body, custom_html: "", replace_custom_html: replace };
         });
         const updated = await api.updateEmails(c.slug, c.emails);
         setCreated(updated);
@@ -251,12 +253,19 @@ export default function NewCampaignPage() {
     try {
       if (!created) throw new Error("Age send create korun (✨ Draft with Agent click korlei hoy)");
       const cp = emailCopy[ref] || {};
+      const current = (created.emails || []).find((e) => (e.ref || "E1") === ref);
+      const replace = !!current?.custom_html;
+      if (replace && !window.confirm("Replace this email's custom HTML with the branded copy editor?")) {
+        setBusy(false);
+        return;
+      }
       const patched = (created.emails || []).map((e) =>
         (e.ref || "E1") === ref
           ? { ...e, subject: cp.subject ?? e.subject, preview_text: cp.preview ?? e.preview_text, body: cp.body ?? e.body }
           : e
       );
-      const upd = await api.updateEmails(created.slug, patched);
+      const upd = await api.updateEmails(created.slug, patched.filter((row) => (row.ref || "E1") === ref),
+        { only_ref: ref, email_language: form.email_language });
       setCreated(upd);
       const fresh = {};
       (upd.emails || []).forEach((e) => {
@@ -274,6 +283,8 @@ export default function NewCampaignPage() {
   }
 
   async function draftWithAgent() {
+    const overwrite = !!created?.emails?.some((e) => e.custom_html);
+    if (overwrite && !window.confirm("Draft with Agent will replace saved custom HTML. Continue?")) return;
     setBusy(true);
     setError("");
     setFlash("");
@@ -285,7 +296,7 @@ export default function NewCampaignPage() {
         c = await api.createCampaign(campaignPayload());
         setCreated(c);
       }
-      const gen = await generateWithRetry(c.slug);
+      const gen = await generateWithRetry(c.slug, overwrite);
       const { copy, written } = absorbAgentCopy(gen);
       setCreated(gen);
       setEmailCopy((prev) => ({ ...prev, ...copy }));
@@ -557,6 +568,15 @@ export default function NewCampaignPage() {
                 <textarea className="input" rows={3} placeholder="e.g. Native pattern-interrupt: stack question → speed proof → 30% dev credit reactivation" value={form.offer} onChange={(e) => set("offer", e.target.value)} />
               </div>
               <div className="grid" style={{ gridTemplateColumns: "1fr 1fr" }}>
+                <div className="field">
+                  <label htmlFor="email-language">Email language</label>
+                  <select id="email-language" className="input" value={form.email_language}
+                    onChange={(e) => set("email_language", e.target.value)}>
+                    <option value="en">English Email</option>
+                    <option value="bn">Bangla Email</option>
+                    <option value="mixed">English + Bangla (Standard)</option>
+                  </select>
+                </div>
                 <div className="field"><label>Sender name (From)</label>
                   <input className="input" value={form.sender_name} onChange={(e) => set("sender_name", e.target.value)} placeholder="Custom sender name" />
                 </div>
@@ -634,6 +654,17 @@ export default function NewCampaignPage() {
                     journey: {savedEmail?.journey_name || "auto"} · CTA: {savedEmail?.cta_label || "auto"}
                   </span>
                 </div>
+                {created && savedEmail && (
+                  <CustomEmailEditor key={created.slug + em.ref} campaign={created} email={savedEmail}
+                    language={form.email_language} subject={cp.subject ?? savedEmail.subject} previewText={cp.preview ?? savedEmail.preview_text}
+                    onSaved={(updated) => {
+                      setCreated(updated);
+                      const row = updated.emails.find((e) => (e.ref || "E1") === em.ref);
+                      setEmailCopy((current) => ({ ...current, [em.ref]: {
+                        subject: row.subject, preview: row.preview_text, body: row.body,
+                      } }));
+                    }} />
+                )}
                 {previewOpen[em.ref] && htmlReady && (
                   <div style={{ marginTop: 12, border: "1px solid var(--border)", borderRadius: "var(--radius)", overflow: "hidden" }}>
                     <div style={{ padding: "7px 12px", background: "var(--surface-2)", borderBottom: "1px solid var(--border)", fontSize: 11.5, fontWeight: 700, color: "var(--ink-3)", textTransform: "uppercase", letterSpacing: ".04em" }}>

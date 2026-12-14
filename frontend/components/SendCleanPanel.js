@@ -11,7 +11,7 @@ function yes(v) {
 }
 
 function disp(v) {
-  if (v === null || v === undefined || v === "") return "-";
+  if (v == null || /^(?:undefined|null|nan)%?$/i.test(String(v).trim()) || v === "") return "Unavailable";
   if (typeof v === "object") {
     try {
       return JSON.stringify(v);
@@ -23,9 +23,10 @@ function disp(v) {
 }
 
 function DomainBadge({ label, value }) {
+  const unavailable = value == null || value === "";
   return (
     <span className={`badge ${yes(value) ? "b-success" : "b-warning"}`}>
-      <span className="dot" />{label}: {yes(value) ? "valid" : "not valid"}
+      <span className="dot" />{label}: {unavailable ? "unknown" : yes(value) ? "valid" : "not valid"}
     </span>
   );
 }
@@ -61,7 +62,7 @@ export default function SendCleanPanel() {
         <h3>SendClean - live</h3>
         <span className="hint" style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
           <span className={`badge ${snap?.live ? "b-success" : "b-warning"}`}>
-            <span className="dot" />{snap?.live ? "LIVE" : "NOT LIVE"}
+            <span className="dot" />{snap?.live ? "Connected" : busy && !snap ? "Checking" : "Unavailable"}
           </span>
           <button className="btn btn-secondary btn-sm" disabled={busy} onClick={load}>{busy ? "Refreshing…" : "Refresh"}</button>
         </span>

@@ -521,20 +521,47 @@ def test_clicks_are_never_deduplicated():
         "the duplicate check must apply to opens only")
 
 def test_delivery_is_never_inferred_from_a_send():
-    """Delivery must come from the provider, not from "we handed it over".
+    """Only confirmed message outcomes advance delivery and bounce counts."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app import models, routes
 
-    Those are different claims and only one of them is true. The Delivery column sat
-    permanently blank on every sequence send because nothing stored the confirmation the
-    provider does send - only opens and clicks were kept.
-    """
-    import inspect
-    from app import routes
-    src = inspect.getsource(routes._engagement_summary)
-    assert "delivered" in src
-    assert "no delivery confirmation" in src, "the absent case must say so"
-    # and the webhook receiver must actually store them now
-    recv = inspect.getsource(routes.sendclean_webhook)
-    assert "_record_delivery" in recv
+    engine = create_engine("sqlite:///:memory:")
+    models.Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as db:
+            slug = "delivery-proof"
+            email = "recipient@example.test"
+            delivered, bounced, unknown = [
+                f"sw-seq-{slug}-E{i}-aabbccdd11" for i in range(1, 4)
+            ]
+            db.add(models.Campaign(slug=slug, title="Delivery proof"))
+            db.add(models.SequenceEnrollment(
+                campaign_slug=slug, email=email, token="test-token", history_json=[
+                    {"ref": f"E{i}", "x_unique_id": xid}
+                    for i, xid in enumerate((delivered, bounced, unknown), 1)
+                ],
+            ))
+            db.add(models.EngagementEvent(
+                campaign_slug=slug, email=email, x_unique_id=unknown, event_type="open",
+            ))
+            db.flush()
+            before = routes._delivery_totals(db)
+            assert before["sent"] == before["delivery_unknown"] == 3
+            assert before["delivered"] == before["bounced"] == 0
+
+            routes._record_delivery(db, {}, delivered, email)
+            routes._record_delivery(db, {}, delivered, email)
+            db.add(models.DeliveryStatus(
+                campaign_slug=slug, email=email, x_unique_id=bounced, status="hard_bounce",
+            ))
+            db.flush()
+            after = routes._delivery_totals(db)
+            assert (after["delivered"], after["bounced"], after["delivery_unknown"]) == (1, 1, 1)
+            assert routes._delivery_kpi(after)["value"] == "-"
+            assert routes._delivery_kpi(after, bounce=True)["value"] == "33.33%"
+    finally:
+        engine.dispose()
 
 
 def test_the_receiver_stores_what_it_used_to_discard():

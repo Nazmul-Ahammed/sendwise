@@ -1,5 +1,6 @@
 "use client";
 
+import { RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 
@@ -98,7 +99,7 @@ export default function RefreshRatesButton({
         onClick={run}
         title={title}
       >
-        {busy ? "Updating…" : `⟳ ${label}`}
+        <RefreshCw size={15} className={busy ? "refresh-spin" : undefined} aria-hidden="true" /> {busy ? "Updating…" : label}
       </button>
     </span>
   );

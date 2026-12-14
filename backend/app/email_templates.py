@@ -431,7 +431,7 @@ APPROVED_TEMPLATES = {
     "turbo_guard": {
         "file": "turbo-guard-email-template.html",
         "name": "Turbo Guard",
-        "tag": "WordPress security, made clear",
+        "tag": "Protect. Detect. Review.",
         "footer": "Turbo Guard - Security & Malware Scanner for WordPress",
         "marker": "<!-- Turbo Guard Email Template -->",
         "logo_width": 42,
@@ -579,24 +579,18 @@ def _logos():
     return _LOGOS
 
 
-def _approved_template_logo(filename):
-    """Read the exact logo embedded in a user-approved email template.
+def _approved_template_logo(product):
+    """Serve the raster version of the approved artwork over HTTPS."""
+    import os
 
-    The canonical artwork stays in brand_docs, so the renderer and the supplied design
-    cannot quietly drift into two different logos.
-    """
-    import os as _os
-    path = _os.path.join(
-        _os.path.dirname(_os.path.abspath(__file__)),
-        "brand_docs", filename,
-    )
-    try:
-        with open(path, encoding="utf-8") as fh:
-            source = fh.read()
-        match = re.search(r'<img\s+src="(data:image/[^\"]+)"', source, re.IGNORECASE)
-        return match.group(1) if match else ""
-    except OSError:
+    if product == "turbo_guard":
+        return ""  # This approved template uses a text wordmark.
+    filename = f"{product}-approved-logo.png"
+    path = os.path.join(os.path.dirname(__file__), "brand_assets", filename)
+    if not os.path.isfile(path):
         return ""
+    base = os.getenv("PUBLIC_BASE_URL", "https://sendwise.ibos.agency").rstrip("/")
+    return f"{base}/api/assets/{filename}"
 
 
 def _tint(hex_color, ratio=0.78):
@@ -613,7 +607,7 @@ def _tint(hex_color, ratio=0.78):
 
 
 def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1, headline="",
-                 unsubscribe_url="", force_cta_url="", signer_name=""):
+                 unsubscribe_url="", force_cta_url="", signer_name="", language=""):
     """Render the standard branded email around the plain-text body.
 
     `variant` is accepted for backwards compatibility only: the design is now a
@@ -626,6 +620,8 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
     any stale sign-off stored inside an older email body.
     """
     b, c = brand_config(product)
+    from .email_language import signoff
+
     approved = APPROVED_TEMPLATES.get(product)
     primary = (approved or {}).get("primary") or b["primary"]
     footer_accent = _tint(primary)
@@ -687,7 +683,7 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
             cta_text_override = _normalise_hex(text_line.group(1))
             i += 1
             continue
-        if not greeting and line.lower() in ("hi,", "hi there,", "hello,", "hello there,", "dear all,"):
+        if not greeting and line.lower() in ("hi,", "hi there,", "hello,", "hello there,", "dear all,", "হ্যালো,", "নমস্কার,"):
             greeting = line
             i += 1
             continue
@@ -723,7 +719,7 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
                 ctas.append((cta[0], cta[1], own_color, own_text))
             i += 1
             continue
-        if line.lower().rstrip(",") in ("best regards", "best regard", "regards", "warm regards"):
+        if line.lower().rstrip(",") in ("best regards", "best regard", "regards", "warm regards", "শুভেচ্ছান্তে", "শুভেচ্ছাসহ"):
             j = i + 1
             while j < len(lines):
                 if lines[j]:
@@ -735,7 +731,7 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
         body_lines.append(line)
         i += 1
 
-    logo = (_approved_template_logo(approved["file"]) if approved
+    logo = (_approved_template_logo(product) if approved
             else _logos().get(product, ""))
     if approved and approved.get("logo_required", True) and not logo:
         raise RuntimeError(
@@ -746,7 +742,7 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
     if logo:
         # Must be a public HTTPS raster URL: email clients block SVG and strip data: URIs.
         logo_width = approved["logo_width"] if approved else 40
-        logo_img = (f'<img src="{logo}" alt="{_esc(brand_name)}" width="{logo_width}" border="0" '
+        logo_img = (f'<img class="sw-brand-logo" src="{logo}" alt="{_esc(brand_name)}" width="{logo_width}" border="0" '
                     f'style="display:block;width:{logo_width}px;max-width:{logo_width}px;height:auto;border:0;'
                     f'outline:none;text-decoration:none;">')
         # The mark and the wordmark sit together, vertically centred and sized to balance:
@@ -864,15 +860,18 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
 
     final_signer = str(signer_name or "").strip() or signer or brand_name.title()
     parts.append(f'<p style="margin:28px 0 0;font-size:14px;color:{text_color};">'
-                 f'Best regards,<br>{_esc(final_signer)}</p>')
+                 f'{_esc(signoff(language))}<br>{_esc(final_signer)}</p>')
 
     if unsubscribe_url:
+        localized = language in ("bn", "mixed")
+        opt_in = (f'{_esc(brand_name)} থেকে আপডেট পেতে আপনি সম্মতি দিয়েছিলেন। ' if localized else
+                  f'You are receiving this because you opted in to updates from {_esc(brand_name)}. ')
+        opt_out = "আনসাবস্ক্রাইব করুন" if localized else "Unsubscribe"
         parts.append(
             f'<p style="margin:22px 0 0;padding-top:14px;border-top:1px solid {TEMPLATE_RULE};'
-            f'font-size:11.5px;line-height:1.6;color:#8A8A9A;">'
-            f'You are receiving this because you opted in to updates from {_esc(brand_name)}. '
-            f'<a href="{_esc(unsubscribe_url)}" style="color:#8A8A9A;text-decoration:underline;">'
-            f'Unsubscribe</a> to stop receiving these emails.</p>'
+            f'font-size:11.5px;line-height:1.6;color:#666676;">{opt_in}'
+            f'<a href="{_esc(unsubscribe_url)}" style="color:#666676;text-decoration:underline;">'
+            f'{opt_out}</a>.</p>'
         )
 
     content = "".join(parts)
@@ -884,8 +883,9 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
 
     approved_marker = approved["marker"] if approved else ""
     footer_tagline = approved["footer"] if approved else tagline
+    html_lang = "bn" if language in ("bn", "mixed") else "en"
     return f"""<!DOCTYPE html>
-<html>
+<html lang="{html_lang}">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -896,6 +896,8 @@ def body_to_html(body_text, product="turbo", cta_url="", cta_text="", variant=1,
   @media only screen and (max-width:620px){{
     .sw-card{{width:100%!important;border-radius:0!important;}}
     .sw-body{{padding:24px 20px!important;}}
+    .sw-header{{padding:14px 20px!important;}}
+    .sw-brand-logo{{max-width:130px!important;max-height:64px!important;width:auto!important;height:auto!important;}}
   }}
 </style>
 </head>
@@ -912,7 +914,7 @@ style="background:{TEMPLATE_CARD};border-radius:12px;overflow:hidden;border-top:
 
 <!-- Header -->
 <tr>
-<td style="padding:16px 32px;border-bottom:1px solid {TEMPLATE_RULE};">
+<td class="sw-header" style="padding:16px 32px;border-bottom:1px solid {TEMPLATE_RULE};">
 <table width="100%" cellpadding="0" cellspacing="0">
 <tr>
 <td align="left">{brand_mark}</td>

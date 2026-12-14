@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from . import email_provider as ep
-from . import models
+from . import models, bounce_audiences
 from . import sendclean_client as sc
 
 # A lookup is the provider's slowest call and has been seen to hang; every one is bounded.
@@ -230,6 +230,8 @@ def sync(db, campaign=None, budget=DEFAULT_BUDGET, refresh=False, dry_run=False)
                 _upsert(db, xid, slug, ref, email, status, raw_status)
                 if previous_status and previous_status[0] == status:
                     continue
+                if status in BOUNCES:
+                    bounce_audiences.apply_bounce(db, email, xid, status)
                 if status == "hard_bounce":
                     _suppress_for_bounce(db, email, "hard_bounce")
                     counts["suppressed"] += 1

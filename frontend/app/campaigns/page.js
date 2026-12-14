@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, ArrowRight, Mail, Plus, Search } from "lucide-react";
 import Link from "next/link";
 import AppShell from "../../components/AppShell";
+import LoadingState from "../../components/LoadingState";
 import CampaignTable from "../../components/CampaignTable";
 import RefreshRatesButton from "../../components/RefreshRatesButton";
 import { api } from "../../lib/api";
@@ -20,6 +22,15 @@ export default function CampaignsPage() {
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState("all");
   const [page, setPage] = useState(1);
+  const [searchText, setSearchText] = useState("");
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setPage(1);
+      setQuery(searchText.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchText]);
   const inFlight = useRef(null);
   const hasSending = result?.has_sending || false;
 
@@ -31,7 +42,7 @@ export default function CampaignsPage() {
     inFlight.current = controller;
     setLoading(true);
     try {
-      const next = await api.sendsPage(page, filter, signal);
+      const next = await api.sendsPage(page, filter, signal, query);
       if (signal.aborted) return;
       setResult(next);
       setError("");
@@ -53,7 +64,7 @@ export default function CampaignsPage() {
         setLoading(false);
       }
     }
-  }, [filter, page]);
+  }, [filter, page, query]);
 
   useEffect(() => {
     load({ replace: true });
@@ -88,48 +99,56 @@ export default function CampaignsPage() {
             ⟳ auto-updating
           </span>
           <RefreshRatesButton updatedAt={updatedAt} onDone={() => load({ replace: true })} />
-          <Link className="btn btn-primary" href="/campaigns/new">+ New Send</Link>
+          <Link className="btn btn-primary" href="/campaigns/new"><Plus size={17} aria-hidden="true" /> New Send</Link>
         </div>
       </div>
 
-      {error && <div className="note n-warn"><span>{error}</span></div>}
+      {error && <div className="note n-warn refresh-note" role="alert">
+        <span>{result ? "Showing the last loaded sends. " : ""}{error}</span>
+        <button className="btn btn-secondary btn-sm" disabled={loading} onClick={() => load({ replace: true })}>Retry</button>
+      </div>}
       {metricsError && <div className="note n-warn"><span>Metrics unavailable. {metricsError}</span></div>}
       {!result && !error && (
-        <div className="loading"><span className="spinner" /> Loading sends…</div>
+        <LoadingState label="Loading sends…" />
       )}
 
-      {result && counts.all === 0 && (
+      {result && counts.all === 0 && !query && (
         <div className="card">
           <div className="empty">
             <div className="e-ico">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                <path d="M3 8l9 6 9-6" />
-              </svg>
+              <Mail size={21} aria-hidden="true" />
             </div>
             <b>No sends yet</b>
             <p>Create your first campaign or journey and it will show up here with its results.</p>
-            <Link className="btn btn-primary" href="/campaigns/new">+ New Send</Link>
+            <Link className="btn btn-primary" href="/campaigns/new"><Plus size={17} aria-hidden="true" /> New Send</Link>
           </div>
         </div>
       )}
 
-      {result && counts.all > 0 && (
-        <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-          <div className="card-h" style={{ padding: "22px 22px 0", marginBottom: 14 }}>
-            <div>
-              <h3>My sends</h3>
-              <span className="hint">{counts.all} in app</span>
+      {result && (counts.all > 0 || query) && (
+        <div className="card section-card" aria-busy={loading}>
+          <div className="send-list-head">
+            <div className="send-list-tools">
+              <div>
+                <h3>My sends</h3>
+                <span className="hint">{counts.all} {query ? "matching sends" : "in app"}</span>
+              </div>
+              <div className="search-field">
+                <Search size={17} aria-hidden="true" />
+                <input className="input" type="search" aria-label="Search sends by title or product"
+                  placeholder="Search title or product" value={searchText}
+                  onChange={(event) => setSearchText(event.target.value)} />
+              </div>
             </div>
-            {/* Narrowing the list is the first thing anyone wants on a list of sends. */}
-            <div className="inline">
+            <div className="send-tabs" role="group" aria-label="Filter sends">
               {FILTERS.map((f) => (
                 <button
                   key={f.id}
-                  className={`btn btn-sm ${filter === f.id ? "btn-primary" : "btn-secondary"}`}
+                  className="send-tab"
+                  aria-pressed={filter === f.id}
                   onClick={() => { setFilter(f.id); setPage(1); }}
                 >
-                  {f.label} ({counts[f.id]})
+                  {f.label} <span className="send-tab-count">{counts[f.id]}</span>
                 </button>
               ))}
             </div>
@@ -138,7 +157,8 @@ export default function CampaignsPage() {
           {shown.length === 0 ? (
             <div className="empty">
               <b>Nothing in this filter</b>
-              <p>No sends match “{FILTERS.find((f) => f.id === filter)?.label}”.</p>
+              <p>{query ? "Try another title or product." : "No sends match this status."}</p>
+              {query && <button className="btn btn-secondary btn-sm" onClick={() => setSearchText("")}>Clear search</button>}
             </div>
           ) : (
             <CampaignTable campaigns={shown} onChanged={() => load({ replace: true })} />
@@ -150,9 +170,9 @@ export default function CampaignsPage() {
               </span>
               <span className="pager-controls">
                 <button type="button" className="btn btn-secondary btn-sm" disabled={loading || result.page <= 1}
-                  onClick={() => setPage(result.page - 1)}>Previous</button>
+                  onClick={() => setPage(result.page - 1)}><ArrowLeft size={14} aria-hidden="true" /> Previous</button>
                 <button type="button" className="btn btn-secondary btn-sm" disabled={loading || result.page >= result.pages}
-                  onClick={() => setPage(result.page + 1)}>Next</button>
+                  onClick={() => setPage(result.page + 1)}>Next <ArrowRight size={14} aria-hidden="true" /></button>
               </span>
             </div>
           )}

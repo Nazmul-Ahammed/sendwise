@@ -179,6 +179,15 @@ def snapshot(db, include_trashed=True):
              "tags": list(m.tags or [])}
             for m in db.query(models.AudienceMember).all()
         ],
+        "audience_bounce_blocks": [
+            {"audience_id": b.audience_id, "email": b.email, "reason": b.reason,
+             "blocked_at": b.blocked_at, "restored_at": b.restored_at}
+            for b in rows(models.AudienceBounceBlock)
+        ],
+        "audience_bounce_events": [
+            {"audience_id": e.audience_id, "email": e.email, "xid": e.xid}
+            for e in rows(models.AudienceBounceEvent)
+        ],
         "suppressions": [
             {"email": s.email, "reason": s.reason, "created_at": iso(s.created_at)}
             for s in db.query(models.Suppression).all()
@@ -381,12 +390,40 @@ def restore(db, payload):
         # the membership below, so they land in the right list and nowhere else.
         c_by_id[c.get("id")] = row
 
+    # Restore block history before linking members. Existing restore decisions win.
+    from . import bounce_audiences as guard
+    db.flush()
+    for audience_id in sorted({aud.id for aud in by_id.values()}):
+        guard.lock_audience(db, audience_id)
+    by_audience_blocks = {}
+    for model, key, columns in (
+        (models.AudienceBounceBlock, "audience_bounce_blocks", ("email", "reason", "blocked_at", "restored_at")),
+        (models.AudienceBounceEvent, "audience_bounce_events", ("email", "xid")),
+    ):
+        for item in payload.get(key) or []:
+            aud = by_id.get(item.get("audience_id"))
+            email = str(item.get("email") or "").strip().lower()
+            if not aud or not email:
+                continue
+            pk = (aud.id, email)
+            if model is models.AudienceBounceEvent:
+                if not item.get("xid"):
+                    continue
+                pk += (item["xid"],)
+            if db.get(model, pk) is None:
+                data = {name: str(item.get(name) or "") for name in columns}
+                db.add(model(audience_id=aud.id, **{**data, "email": email}))
+    db.flush()
     # --- membership (and its audience-scoped tags) -----------------------
     db.flush()
     for m in payload.get("audience_members") or []:
         aud = by_id.get(m.get("audience_id"))
         con = c_by_id.get(m.get("contact_id"))
         if not aud or not con:
+            continue
+        if aud.id not in by_audience_blocks:
+            by_audience_blocks[aud.id] = {row.email for row in guard.blocked_query(db, aud.id).all()}
+        if con.email in by_audience_blocks[aud.id]:
             continue
         snap_tags = normalise_tags(m.get("tags") or [])
         link = (db.query(models.AudienceMember)

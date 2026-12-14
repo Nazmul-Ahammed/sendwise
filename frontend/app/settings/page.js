@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import LoadingState from "../../components/LoadingState";
 import AppShell from "../../components/AppShell";
 import { api } from "../../lib/api";
 
@@ -19,6 +20,22 @@ function fmt(v) {
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState(null);
+  const [deliveryDetails, setDeliveryDetails] = useState(null);
+  const [deliveryDetailsError, setDeliveryDetailsError] = useState("");
+  const [deliveryDetailsBusy, setDeliveryDetailsBusy] = useState(false);
+
+  async function readDeliveryDetails() {
+    setDeliveryDetailsBusy(true);
+    setDeliveryDetailsError("");
+    try {
+      setDeliveryDetails(await api.deliveryMetricDetails());
+    } catch (e) {
+      setDeliveryDetailsError(e.message);
+    } finally {
+      setDeliveryDetailsBusy(false);
+    }
+  }
+
   const [error, setError] = useState("");
   const [flash, setFlash] = useState("");
   const [reportForm, setReportForm] = useState(null);
@@ -271,7 +288,7 @@ export default function SettingsPage() {
   if (!settings && !error) {
     return (
       <AppShell active="/settings">
-        <div className="loading"><span className="spinner" /> Loading settings…</div>
+        <LoadingState label="Loading settings…" />
       </AppShell>
     );
   }
@@ -324,6 +341,29 @@ export default function SettingsPage() {
       {error && <div className="note n-warn">⚠ {error}</div>}
       {flash && <div className="note n-success">✓ {flash}</div>}
 
+      {settings && (
+        <section className="card" style={{ marginBottom: 16 }}>
+          <div className="card-h"><h3>Dashboard delivery calculations</h3></div>
+          <dl>
+            <dt>Delivered</dt><dd>Count of messages confirmed delivered by SendClean.</dd>
+            <dt>Delivery rate</dt><dd>Delivered divided by all sent messages once every outcome is confirmed.</dd>
+            <dt>Bounce rate</dt><dd>Confirmed hard and soft bounces divided by all sent messages.</dd>
+          </dl>
+          <button className="btn btn-secondary btn-sm" onClick={readDeliveryDetails} disabled={deliveryDetailsBusy}>
+            {deliveryDetailsBusy ? "Loading…" : "View delivery data"}
+          </button>
+          {deliveryDetailsError && <p role="alert">{deliveryDetailsError}</p>}
+          {deliveryDetails && (
+            <dl>
+              <dt>Messages sent</dt><dd>{deliveryDetails.sent.toLocaleString()}</dd>
+              <dt>Confirmed delivered + unknown</dt><dd>{deliveryDetails.delivered_plus_unknown.toLocaleString()}</dd>
+              <dt>Confirmed outcomes</dt><dd>{deliveryDetails.delivery_resolved.toLocaleString()}</dd>
+              <dt>Unknown</dt><dd>{deliveryDetails.delivery_unknown.toLocaleString()}</dd>
+              <dt>Pending</dt><dd>{deliveryDetails.delivery_pending.toLocaleString()}</dd>
+            </dl>
+          )}
+        </section>
+      )}
       {settings && (
         <>
           <div className="card" style={{ marginBottom: 16, border: `1px solid ${trendEnabled ? "var(--success-border)" : "var(--border)"}` }}>

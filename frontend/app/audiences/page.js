@@ -1,5 +1,7 @@
 "use client";
 
+import { CircleCheck, List, Plus, RefreshCw, Tags, Users } from "lucide-react";
+import KpiCard from "../../components/KpiCard";
 import { useEffect, useRef, useState } from "react";
 import AppShell from "../../components/AppShell";
 import TagSelect from "../../components/TagSelect";
@@ -22,6 +24,10 @@ export default function AudiencesPage() {
   const [summaries, setSummaries] = useState(null);
   const [listLoading, setListLoading] = useState(true);
   const [summaryError, setSummaryError] = useState("");
+  const [bounceProtection, setBounceProtection] = useState(null);
+  const [bounceBusy, setBounceBusy] = useState(false);
+  const [bounceError, setBounceError] = useState("");
+
   const [selected, setSelected] = useState(null);   // audience id
   const [loadedDetail, setDetail] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -29,6 +35,31 @@ export default function AudiencesPage() {
   const listRequest = useRef(null);
   const detailRequest = useRef(null);
   const detail = loadedDetail?.audience?.id === selected ? loadedDetail : null;
+  useEffect(() => {
+    let active = true;
+    setBounceProtection(null);
+    setBounceError("");
+    if (selected) {
+      api.audienceBounceProtection(selected)
+        .then((result) => { if (active) setBounceProtection(result); })
+        .catch((e) => { if (active) setBounceError(e.message); });
+    }
+    return () => { active = false; };
+  }, [selected]);
+
+  async function changeBounceProtection(id, change) {
+    setBounceBusy(true);
+    setBounceError("");
+    try {
+      const next = await change();
+      setBounceProtection(next.blocked ? next : await api.audienceBounceProtection(id));
+    } catch (e) {
+      setBounceError(e.message);
+    } finally {
+      setBounceBusy(false);
+    }
+  }
+
   const [tagFilters, setTagFilters] = useState([]);
   const [matchMode, setMatchMode] = useState("any");
   // Search inside the open list. An audience can hold thousands of addresses, so finding
@@ -448,9 +479,9 @@ export default function AudiencesPage() {
           </div>
         </div>
         <div className="top-actions">
-          <button className="btn btn-secondary" onClick={() => loadAudiences(selected)} disabled={busy}>Refresh</button>
+          <button className="btn btn-secondary" onClick={() => loadAudiences(selected)} disabled={busy}><RefreshCw size={16} aria-hidden="true" /> Refresh</button>
           <button className="btn btn-primary" onClick={() => setShowNew((v) => !v)}>
-            {showNew ? "Cancel" : "+ New audience"}
+            {showNew ? "Cancel" : <><Plus size={16} aria-hidden="true" /> New audience</>}
           </button>
         </div>
       </div>
@@ -459,27 +490,11 @@ export default function AudiencesPage() {
       {summaryError ? <div className="note n-warn" style={{ marginBottom: 14 }}><span>Audience totals unavailable. {summaryError}</span></div> : null}
       {flash ? <div className="note n-success" style={{ marginBottom: 14 }}><span>{flash}</span></div> : null}
 
-      <div className="grid kpis" style={{ marginBottom: 16 }}>
-        <div className="kpi">
-          <div className="k-label">Audiences</div>
-          <div className="k-value">{listLoading && !audiences.length ? "…" : audiences.length}</div>
-          <div className="k-sub">saved lists</div>
-        </div>
-        <div className="kpi">
-          <div className="k-label">Contacts</div>
-          <div className="k-value">{summaries ? totalMembers : "…"}</div>
-          <div className="k-sub">across all audiences</div>
-        </div>
-        <div className="kpi ok">
-          <div className="k-label">Usable recipients</div>
-          <div className="k-value">{summaries ? totalUsable : "…"}</div>
-          <div className="k-sub">subscribed &amp; not suppressed</div>
-        </div>
-        <div className="kpi">
-          <div className="k-label">Tags</div>
-          <div className="k-value">{summaries ? allTags.length : "…"}</div>
-          <div className="k-sub">{summaries ? allTags.slice(0, 4).join(", ") || "none yet" : "Loading totals"}</div>
-        </div>
+      <div className="grid kpis audience-metrics">
+        <KpiCard icon={List} kpi={{ label: "Audiences", value: listLoading && !audiences.length ? "…" : audiences.length, sub: "Saved lists" }} />
+        <KpiCard icon={Users} kpi={{ label: "Contacts", value: summaries ? totalMembers.toLocaleString() : "…", sub: "Across all audiences" }} />
+        <KpiCard icon={CircleCheck} kpi={{ label: "Usable recipients", value: summaries ? totalUsable.toLocaleString() : "…", sub: "Subscribed and eligible" }} />
+        <KpiCard icon={Tags} kpi={{ label: "Tags", value: summaries ? allTags.length : "…", sub: summaries ? allTags.slice(0, 4).join(", ") || "None yet" : "" }} />
       </div>
 
       {showNew ? (
@@ -520,21 +535,18 @@ export default function AudiencesPage() {
               <button
                 key={a.id}
                 onClick={() => selectAudience(a.id)}
-                style={{
-                  display: "block", width: "100%", textAlign: "left", cursor: "pointer",
-                  padding: "10px 12px", marginBottom: 8, borderRadius: 8,
-                  border: selected === a.id ? "1px solid var(--brand-600)" : "1px solid var(--border)",
-                  background: selected === a.id ? "var(--brand-50, rgba(99,102,241,0.06))" : "transparent",
-                }}
+                className="audience-choice"
+                aria-pressed={selected === a.id}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "center" }}>
-                  <b style={{ fontSize: 13 }}>{a.name}</b>
+                <div className="heading-inline">
+                  <Users size={15} className="section-heading-icon" aria-hidden="true" />
+                  <b className="audience-choice-title">{a.name}</b>
                   {a.usable != null ? <span className="badge b-neutral">{a.usable} usable</span> : null}
                 </div>
                 {a.description ? (
                   <div style={{ fontSize: 11.5, color: "var(--ink-3)", marginTop: 3 }}>{a.description}</div>
                 ) : null}
-                <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", marginTop: 4 }}>
+                <div className="audience-choice-meta">
                   {a.members != null ? `${a.members} contact(s)` : ""}
                   {Object.keys(a.tags || {}).length
                     ? ` · ${Object.keys(a.tags).map((t) => `${t}(${a.tags[t]})`).join(" ")}`
@@ -544,7 +556,7 @@ export default function AudiencesPage() {
             ))}
           </div>
 
-          <div>
+          <div className="audience-detail-stack">
             {!current ? (
               <div className="card"><div className="hint">Select a list on the left.</div></div>
             ) : (
@@ -628,9 +640,40 @@ export default function AudiencesPage() {
                       </span>
                     </div>
                   ) : null}
+                    {bounceError && <p className="hint" role="alert">{bounceError}</p>}
+                    {bounceProtection && (
+                      <div style={{ margin: "12px 0" }}>
+                        <label>
+                          <input type="checkbox" checked={bounceProtection.enabled} disabled={bounceBusy}
+                            onChange={(e) => {
+                              const enabled = e.target.checked;
+                              changeBounceProtection(current.id, () => api.setAudienceBounceProtection(current.id, enabled));
+                            }} /> Remove from this audience after the first confirmed bounce
+                        </label>
+                        <p className="hint">Applies to new hard and soft bounces. Existing blocks stay active when this is off.</p>
+                        {bounceProtection.blocked.length > 0 && (
+                          <details>
+                            <summary>{bounceProtection.blocked.length} blocked contacts</summary>
+                            <p className="hint">Restore allows this address to be added again. Sending suppression stays in place.</p>
+                            <ul>
+                              {bounceProtection.blocked.map(({ email, reason }) => (
+                                <li key={email} style={{ margin: "5px 0" }}>
+                                  {email} · {reason.replace("_", " ")}{" "}
+                                  <button className="btn btn-secondary btn-sm" disabled={bounceBusy}
+                                    onClick={() => changeBounceProtection(current.id, () => api.restoreAudienceBounce(current.id, email))}>
+                                    Restore
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
+                      </div>
+                    )}
                     <AddContacts
                       key={current.id}
                       audienceId={current.id}
+                      bounceBlocks={bounceProtection?.blocked}
                       tagOptions={audienceTagOptions}
                         disabled={busy}
                         onAdded={async () => { await loadAudiences(current.id); }}

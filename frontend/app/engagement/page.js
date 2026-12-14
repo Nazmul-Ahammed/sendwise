@@ -1,6 +1,7 @@
 "use client";
 
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import LoadingState from "../../components/LoadingState";
 import AppShell from "../../components/AppShell";
 import { usePager, Pager } from "../../components/Pagination";
 import { api } from "../../lib/api";
@@ -28,58 +29,74 @@ export default function EngagementPage() {
   // silently changing under the reader.
   const seen = useRef({});
 
+  const engagementRequest = useRef(null);
+  const highlightTimeout = useRef(null);
+  const [pickerLoading, setPickerLoading] = useState(true);
+  const [pickerReload, setPickerReload] = useState(0);
+
   useEffect(() => {
-    api
-      .campaigns()
-      .then((r) => {
-        // /api/campaigns returns a bare array, not an object with a `campaigns` key.
-        const list = (Array.isArray(r) ? r : r.campaigns || []).filter((c) => !c.deleted_at);
+    const controller = new AbortController();
+    setPickerLoading(true);
+    api.campaignPicker(controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
         setCampaigns(list);
-        // Default to the most recently launched send - that is the one being watched.
         const recent = [...list].sort((a, b) =>
           String(b.launched_at || "").localeCompare(String(a.launched_at || ""))
         )[0];
-        setSlug(recent ? recent.slug : list[0]?.slug || "");
+        setSlug((current) => current || recent?.slug || "");
+        setError("");
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => { if (!controller.signal.aborted) setError(e.message); })
+      .finally(() => { if (!controller.signal.aborted) setPickerLoading(false); });
+    return () => controller.abort();
+  }, [pickerReload]);
+
+  const load = useCallback(async (target, replace = false) => {
+    if (!target) return;
+    const pending = engagementRequest.current;
+    if (pending && pending.slug === target && !pending.controller.signal.aborted && !replace) return;
+    pending?.controller.abort();
+    const controller = new AbortController();
+    engagementRequest.current = { slug: target, controller };
+    try {
+      const next = await api.campaignEngagement(target, controller.signal);
+      if (controller.signal.aborted) return;
+      const moved = {};
+      const counts = {};
+      (next.rows || []).forEach((row) => {
+        const previous = seen.current[row.email];
+        counts[row.email] = { opens: row.opens, clicks: row.clicks };
+        if (previous && (previous.opens !== row.opens || previous.clicks !== row.clicks)) moved[row.email] = true;
+      });
+      seen.current = counts;
+      if (Object.keys(moved).length) {
+        setChanged(moved);
+        setPulse((n) => n + 1);
+        clearTimeout(highlightTimeout.current);
+        highlightTimeout.current = setTimeout(() => setChanged({}), 2500);
+      }
+      setData(next);
+      setError("");
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e.message);
+    } finally {
+      if (engagementRequest.current?.controller === controller) engagementRequest.current = null;
+    }
   }, []);
 
-  const load = useCallback(
-    (target) => {
-      const s = target || slug;
-      if (!s) return;
-      return api
-        .campaignEngagement(s)
-        .then((d) => {
-          const now = {};
-          const moved = {};
-          (d.rows || []).forEach((row) => {
-            now[row.email] = { opens: row.opens, clicks: row.clicks };
-            const before = seen.current[row.email];
-            if (before && (before.opens !== row.opens || before.clicks !== row.clicks)) {
-              moved[row.email] = true;
-            }
-          });
-          seen.current = now;
-          if (Object.keys(moved).length) {
-            setChanged(moved);
-            setPulse((n) => n + 1);
-            setTimeout(() => setChanged({}), 2500);
-          }
-          setData(d);
-          setError("");
-        })
-        .catch((e) => setError(e.message));
-    },
-    [slug]
-  );
-
   useEffect(() => {
-    if (!slug) return;
-    load(slug);
+    setData(null);
+    setError("");
+    seen.current = {};
+    setChanged({});
+    if (slug) load(slug, true);
+    return () => {
+      engagementRequest.current?.controller.abort();
+      clearTimeout(highlightTimeout.current);
+    };
   }, [slug, load]);
 
-  // Poll only while the tab is visible: a hidden tab does not need to keep asking.
   useEffect(() => {
     if (!slug || !live) return;
     const id = setInterval(() => {
@@ -99,7 +116,7 @@ export default function EngagementPage() {
           (r.skipped ? `, ${r.skipped} already held` : "") +
           (r.reason ? ` - ${r.reason}` : "")
       );
-      await load(slug);
+      await load(slug, true);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -121,7 +138,7 @@ export default function EngagementPage() {
     <AppShell active="engagement">
       <div className="page-head">
         <div>
-          <h1>Engagement - who opened, who clicked</h1>
+          <h1>Live engagement</h1>
           <p className="sub">
             Updates on its own every {POLL_MS / 1000}s. Opens and clicks are pushed here by
             the provider the moment they happen, so a new one shows up without a refresh.
@@ -525,7 +542,10 @@ export default function EngagementPage() {
         </>
       )}
 
-      {!data && !error && <div className="loading"><span className="spinner" /> Loading engagement…</div>}
+      {!data && !error && (pickerLoading || slug) && <LoadingState label="Loading engagement…" />}
+      {!pickerLoading && !slug && !error && <div className="empty"><b>No sends to review</b></div>}
+      {error && <button className="btn btn-secondary btn-sm"
+        onClick={() => slug ? load(slug, true) : setPickerReload((n) => n + 1)}>Retry loading engagement</button>}
     </AppShell>
   );
 }

@@ -14,7 +14,7 @@ class BrandEmailTemplateTests(unittest.TestCase):
         "trackforce": ("TrackForce Email Template", "Work Visibility Made Simple"),
         "travilo": ("Travilo Email Template", "Connected Travel Business Platform"),
         "turbo": ("Turbo Add-ons Email Template", "Build more. Switch less."),
-        "turbo_guard": ("Turbo Guard Email Template", "WordPress security, made clear"),
+        "turbo_guard": ("Turbo Guard Email Template", "Protect. Detect. Review."),
     }
 
     def test_all_supplied_templates_are_registered_and_present(self):

@@ -86,15 +86,14 @@ logo and tagline change per product; **the layout does not.**
    back to a text wordmark in the product colour.
    Right: the product tagline, 12px bold, product primary colour.
 3. **Body** (32px padding):
-   1. **Greeting** - 14px `#333`. English only: "Hi there," or "Hi,". Never a Bangla greeting,
-      never "Dear [[FNAME]]".
+   1. **Greeting** - 14px `#333`. Use the greeting for the selected campaign language. Never use "Dear [[FNAME]]".
    2. **H1 headline** - 24px, line-height 1.4, product primary colour. This is the send subject.
    3. **Paragraphs** - 15px, line-height 1.7, `#555`.
    4. **Feature rows** - from `- ` lines: `✔` + text, `#333`, 10px vertical padding,
       1px `#eee` divider between rows (no divider after the last row).
    5. **One CTA button** - `Text → URL` (or `Text -> URL`): product primary background,
       white 14px bold text, `padding:13px 28px`, `border-radius:8px`. Exactly one CTA per email.
-   6. **Sign-off** - "Best Regards," + signer, 14px `#333`, 28px top margin.
+   6. **Sign-off** - a closing in the selected language + signer, 14px `#333`, 28px top margin.
 4. **Footer band** - product primary background, 18px padding, centred: product name
    (white 14px bold) over the tagline (11px, 78% light tint of the primary).
 
@@ -117,8 +116,15 @@ logo and tagline change per product; **the layout does not.**
   `utm_source=Sendwise&utm_medium=Email Marketing&utm_campaign={campaign_name}&utm_term=Winter_Sale&utm_content={ref}_bottom_primary_{purpose}`.
 - **The provider does NOT inject a compliance footer.** SendClean adds no unsubscribe or
   physical-address text, so the operator must supply both. Never assume the ESP adds them.
-- Bangla-targeted products keep Bangla body copy; the greeting stays "Hi there,"/"Hi," and the
-  sign-off stays "Best Regards,".
+- Use the campaign's saved **Email language** for every step. **English** uses English
+  subject, preview, greeting, body, CTA label and sign-off. **Bangla** uses professional
+  বাংলা copy, including হ্যালো, and শুভেচ্ছান্তে,. Keep official names, exact prices,
+  product terms and abbreviations intact. **English + Bangla (Standard)** uses Bengali
+  copy with familiar English business terms, one CTA and no duplicate translation.
+- Language changes customer-facing copy only. Use the campaign's From display name,
+  approved product facts, fixed CTA destination, tracking, UTM and unsubscribe policy.
+- Existing campaigns without a saved language retain their prior language behavior.
+  Both AI drafts and rule-based fallback must follow the saved mode.
 
 ## 0.5 Source chain for "Draft with Agent" "Draft with Agent"
 

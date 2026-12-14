@@ -266,12 +266,15 @@ def product_key_for(product):
     from .copy_engine import product_key
     return product_key(product)
 def _final_html(c, e, unsubscribe_url=""):
-    """ALWAYS build a fresh branded HTML design from the final plain-text body at send time.
-    Stale body_html is never trusted - body is the single source of truth.
+    """Render the stored custom source or the branded plain-text draft at send time.
+    The cached preview HTML is never used for sending.
 
     `unsubscribe_url` renders the compliance unsubscribe line. A one-off send has no
     sequence enrollment, so it used to go out with no way to unsubscribe at all.
     """
+    if e.get("custom_html"):
+        from .custom_email import render
+        return render(c, e, unsubscribe_url)
     body = (e.get("body") or "").strip()
     if not body:
         body = f"Hi there,\n\nBest regards,\n{c.sender_name or c.product}"
@@ -282,7 +285,8 @@ def _final_html(c, e, unsubscribe_url=""):
     return body_to_html(body, product_key_for(c.product), variant=e.get("journey_phase", 1),
                         headline=(e.get("subject") or c.title or "").strip(),
                         unsubscribe_url=unsubscribe_url, force_cta_url=forced_cta,
-                        signer_name=c.sender_name or "")
+                        signer_name=c.sender_name or "",
+                        language=(c.audience_options or {}).get("email_language", ""))
 
 
 def _normalise_emails(emails):
@@ -322,17 +326,39 @@ def _sequence_dict(s: models.Sequence):
 
 
 # ---------- dashboard ----------
-def _delivery_totals(db):
+def _campaign_metric_rows(db, rows):
+    """Fetch only the tracking columns required by campaign metrics."""
+    keys = [row.slug for row in rows]
+    if not keys:
+        return {}
+    e, event, delivery = models.SequenceEnrollment, models.EngagementEvent, models.DeliveryStatus
+
+    def group(query, slug_column):
+        grouped = defaultdict(list)
+        for entry in query.filter(slug_column.in_(keys)):
+            grouped[entry.campaign_slug].append(entry)
+        return grouped
+
+    enrollments = group(db.query(e.campaign_slug, e.email, e.history_json), e.campaign_slug)
+    events = group(db.query(event.campaign_slug, event.email, event.event_type, event.is_machine,
+                            event.x_unique_id), event.campaign_slug)
+    deliveries = group(db.query(delivery.campaign_slug, delivery.x_unique_id, delivery.email,
+                                delivery.status, delivery.checked_at), delivery.campaign_slug)
+    return {row.slug: _campaign_rates(row, db, (enrollments[row.slug], events[row.slug], deliveries[row.slug]))
+            for row in rows}
+
+
+def _delivery_totals(db, campaign_metrics=None):
     """Roll up message outcomes and recipient engagement across campaigns."""
     sent = delivered = bounced = pending = openers = clickers = clicks = campaigns = 0
     recipients = proxy_only = 0
     latest = ""
-    for c in db.query(models.Campaign).all():
-        # `_campaign_rates` prefers the provider summary but falls back to this app's own
-        # tracker - the live source, since the provider's lookup is unreliable. Reading
-        # only the summary made the dashboard show 0% while the sends had real opens and
-        # clicks recorded locally.
-        s = _campaign_rates(c, db)
+    c = models.Campaign
+    rows = db.query(c).options(load_only(c.slug, c.delivery_json, c.open_rate, c.click_rate, c.delivery_rate)).all()
+    rollups = _campaign_metric_rows(db, rows)
+    if campaign_metrics is not None:
+        campaign_metrics.update(rollups)
+    for s in rollups.values():
         if not s or not s.get("sent"):
             continue
         campaigns += 1
@@ -528,45 +554,64 @@ def _rate_kpi(label, value, target, icon, lower_is_better=False):
 
 
 def _sends_by_day(db, days=7):
-    """Recipients actually sent, per day, from the stored delivery records."""
-    today = datetime.now(timezone.utc).date()
-    buckets = {}
-    for i in range(days - 1, -1, -1):
-        buckets[(today - timedelta(days=i)).isoformat()] = 0
-    for c in db.query(models.Campaign).all():
-        dj = c.delivery_json or {}
-        raw = str(dj.get("sent_at") or "")
-        if not raw:
-            continue
+    """Count recorded sends, including journey steps, by local calendar date."""
+    try:
+        tz = ZoneInfo(_tz_name(db))
+    except Exception:
+        tz = timezone.utc
+    today = datetime.now(tz).date()
+    first = today - timedelta(days=days - 1)
+    cutoff = (datetime.combine(first, datetime.min.time(), tzinfo=tz)
+              .astimezone(timezone.utc).strftime("%Y-%m-%d"))
+    buckets = {first + timedelta(days=i): 0 for i in range(days)}
+    seen = set()
+
+    def count(raw, xid=None):
+        if not raw or (xid and xid in seen):
+            return
         try:
-            day = datetime.fromisoformat(raw.replace("Z", "+00:00")).date().isoformat()
-        except (TypeError, ValueError):
-            continue
-        if day in buckets:
-            buckets[day] += len(dj.get("recipients") or [])
-    return [{"day": k[5:], "value": v} for k, v in buckets.items()]
+            sent = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if not sent.tzinfo:
+                sent = sent.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return
+        local_day = sent.astimezone(tz).date()
+        if local_day in buckets:
+            buckets[local_day] += 1
+            if xid:
+                seen.add(xid)
+
+    e = models.SequenceEnrollment
+    for (history,) in db.query(e.history_json).filter(e.last_sent_at >= cutoff):
+        for step in history or []:
+            if isinstance(step, dict) and step.get("x_unique_id"):
+                count(step.get("sent_at"), step["x_unique_id"])
+    for (delivery,) in db.query(models.Campaign.delivery_json):
+        delivery = delivery or {}
+        for recipient in delivery.get("recipients") or []:
+            count(recipient.get("sent_at") or delivery.get("sent_at"), recipient.get("x_unique_id"))
+    return [{"day": day.strftime("%m-%d"), "value": value} for day, value in buckets.items()]
 
 
 def _delivery_kpi(totals, *, bounce=False):
-    key, label, target = ("bounce", "Bounce rate", 2.0) if bounce else (
-        "delivery", "Delivery rate", 95.0)
-    kpi = _rate_kpi(label, totals[f"{key}_rate"], target, key, lower_is_better=bounce)
+    sent = totals["sent"]
     resolved = totals["delivery_resolved"]
-    count = totals["bounced" if bounce else "delivered"]
-    sub = (f"{count:,} {'bounced' if bounce else 'delivered'} of {resolved:,} confirmed outcomes"
-           if resolved else "Awaiting provider outcomes")
-    if not bounce:
-        sub += (f" · {totals['delivery_pending']:,} pending"
-                f" · {totals['delivery_unknown']:,} unknown")
-    if resolved < totals["sent"]:
+    if bounce:
+        rate = round(totals["bounced"] / sent * 100, 2) if sent and resolved else None
+        kpi = _rate_kpi("Bounce rate", rate, 2.0, "bounce", lower_is_better=True)
+    else:
+        rate = totals["delivery_rate"] if sent and sent == resolved else None
+        kpi = _rate_kpi("Delivery rate", rate, 95.0, "delivery")
+    kpi["sub"] = ""
+    if resolved < sent:
         kpi["status"] = "info" if resolved else "pending"
-    kpi["sub"] = sub
     return kpi
 
 
 @router.get("/dashboard", dependencies=[Depends(require_user)])
-def dashboard(db: Session = Depends(get_db)):
-    totals = _delivery_totals(db)
+def dashboard(db: Session = Depends(get_db), view: str = ""):
+    campaign_metrics = {} if view == "overview" else None
+    totals = _delivery_totals(db, campaign_metrics)
     kpis = [
         _delivery_kpi(totals),
         # Deliberately NOT graded. An open is a pixel fetch, and a machine can fetch it;
@@ -602,8 +647,15 @@ def dashboard(db: Session = Depends(get_db)):
                 "click_min": s.get("click_min"), "click_max": s.get("click_max"),
                 "actual": s.get("actual_open"), "status": status,
             })
-    campaigns = db.query(models.Campaign).order_by(models.Campaign.id.desc()).limit(20).all()
-    jobs = db.query(models.Job).order_by(models.Job.id.desc()).limit(50).all()
+    if view == "overview":
+        recent_campaigns = [
+            {**row, "rates": campaign_metrics.get(row["slug"], {})}
+            for row in _sends_page(db, 1, "all")["items"][:8]
+        ]
+    else:
+        campaigns = db.query(models.Campaign).order_by(models.Campaign.id.desc()).limit(20).all()
+        recent_campaigns = [_campaign_dict(c, db) for c in campaigns]
+    jobs = db.query(models.Job).order_by(models.Job.id.desc()).limit(12 if view == "overview" else 50).all()
 
     def thr(label, value, limit, target, lower_is_better=False):
         if value is None:
@@ -614,13 +666,13 @@ def dashboard(db: Session = Depends(get_db)):
                 "status": "pass" if ok else ("warn" if near else "fail")}
 
     thresholds = [
-        thr("Delivery rate", totals["delivery_rate"], ">= 95%", 95.0),
-        thr("Bounce rate", totals["bounce_rate"], "<= 2%", 2.0, lower_is_better=True),
+        {**_delivery_kpi(totals), "limit": ">= 95%"},
+        {**_delivery_kpi(totals, bounce=True), "limit": "<= 2%"},
         thr("Open rate (tracked)", totals["open_rate"], ">= 11.5%", 11.5),
         thr("Click rate", totals["click_rate"], ">= 1.3%", 1.3),
         {"label": "Emails sent", "value": f"{totals['sent']:,}", "limit": "tracked sends",
          "status": "pass" if totals["sent"] else "pending"},
-        {"label": "Delivered", "value": f"{totals['delivered']:,}", "limit": "per recipient",
+        {"label": "Delivered", "value": f"{totals['delivered']:,}", "limit": "messages",
          "status": "pass" if totals["delivered"] else "pending"},
     ]
     gates = (main_campaign.gates_json or []) if main_campaign else []
@@ -630,7 +682,7 @@ def dashboard(db: Session = Depends(get_db)):
         "clicks_by_day": clicks_by_day,
         "totals": totals,
         "stage_rates": stage_rates,
-        "recent_campaigns": [_campaign_dict(c, db) for c in campaigns],
+        "recent_campaigns": recent_campaigns,
         "jobs": [{"id": j.id, "job_type": j.job_type, "title": j.title, "detail": j.detail, "status": j.status, "created_at": j.created_at} for j in jobs],
         "thresholds": thresholds,
         "launch_gates": {"passed": passed, "total": len(gates)},
@@ -665,18 +717,24 @@ class CampaignCreate(BaseModel):
     manual_emails: list = []
     send_mode: Literal["direct", "draft", "schedule"] = "direct"
     send_test_first: str = "false"
+    email_language: Literal["en", "bn", "mixed"] = "en"
 
 
 @router.get("/campaigns", dependencies=[Depends(require_user)])
 def list_campaigns(db: Session = Depends(get_db), view: str = "", page: int = 1,
-                   status_filter: Literal["all", "live", "draft"] = "all"):
+                   status_filter: Literal["all", "live", "draft"] = "all", q: str = ""):
+    if view == "picker":
+        c = models.Campaign
+        return [dict(row._mapping) for row in db.query(
+            c.slug, c.title, c.product, c.status, c.launched_at,
+        ).order_by(c.id.desc())]
     if view == "list":
-        return _sends_page(db, page, status_filter)
+        return _sends_page(db, page, status_filter, q)
     rows = db.query(models.Campaign).order_by(models.Campaign.id.desc()).all()
     return [_campaign_dict(c, db) for c in rows]
 
 
-def _sends_page(db, page, status_filter):
+def _sends_page(db, page, status_filter, q=""):
     c = models.Campaign
     e = models.SequenceEnrollment
     from sqlalchemy import func
@@ -695,10 +753,14 @@ def _sends_page(db, page, status_filter):
             return func.coalesce(func.json_array_length(value), 0)
 
     rows = db.query(
-        c.slug, c.title, c.status, c.audience_count, c.sequence_type, c.sequence_slug,
+        c.slug, c.title, c.product, c.status, c.audience_count, c.sequence_type, c.sequence_slug,
         c.provider_message_id, array_length(c.emails_json).label("email_count"),
         array_length(c.delivery_json["recipients"]).label("sent_count"),
     ).order_by(c.id.desc()).all()
+    query = (q or "").strip().casefold()
+    if query:
+        words = query.split()
+        rows = [row for row in rows if all(word in f"{row.title} {row.product}".casefold() for word in words)]
     summaries = {
         row.campaign_slug: _enrollment_counts(row._mapping)
         for row in db.query(
@@ -742,23 +804,7 @@ def sends_list_metrics(slugs: str = "", db: Session = Depends(get_db)):
     rows = (db.query(c).options(load_only(c.slug, c.delivery_json, c.open_rate,
                                          c.click_rate, c.delivery_rate))
             .filter(c.slug.in_(keys)).all())
-    tracking_slugs = [row.slug for row in rows]
-
-    def by_slug(query, slug_col):
-        grouped = defaultdict(list)
-        for entry in query.filter(slug_col.in_(tracking_slugs)):
-            grouped[entry.campaign_slug].append(entry)
-        return grouped
-
-    e, event, delivery = models.SequenceEnrollment, models.EngagementEvent, models.DeliveryStatus
-    enrollments = by_slug(db.query(e.campaign_slug, e.email, e.history_json), e.campaign_slug)
-    events = by_slug(db.query(event.campaign_slug, event.email, event.event_type, event.is_machine,
-                         event.x_unique_id),
-                     event.campaign_slug)
-    deliveries = by_slug(db.query(delivery.campaign_slug, delivery.x_unique_id, delivery.email, delivery.status, delivery.checked_at),
-                         delivery.campaign_slug)
-    return {row.slug: _campaign_rates(row, db, (enrollments[row.slug], events[row.slug], deliveries[row.slug]))
-            for row in rows}
+    return _campaign_metric_rows(db, rows)
 
 
 def _sendclean_send(db, c, email_row, recipients, html, x_unique_id, tracking_domain=""):
@@ -908,6 +954,7 @@ def create_campaign(body: CampaignCreate, db: Session = Depends(get_db)):
         sequence_json=stages,
         audience_options={
             "schema_version": 3,
+            "email_language": body.email_language,
             "provider": "sendclean",
             "mode": rec_mode,
             "audience_id": int(body.audience_id or 0),
@@ -1953,7 +2000,7 @@ def sequence_overview(db: Session = Depends(get_db)):
         emails = [e for e in (c.emails_json or []) if e.get("ref")]
         if len(emails) < 2:
             continue
-        missing = [e["ref"] for e in emails if len((e.get("body") or "").strip()) < 40]
+        missing = [e["ref"] for e in emails if not e.get("custom_html") and len((e.get("body") or "").strip()) < 40]
         run_targets.append({
             "slug": c.slug, "title": c.title, "product": c.product, "status": c.status,
             "emails": len(emails), "refs": [e["ref"] for e in emails],
@@ -2247,6 +2294,7 @@ async def sendclean_webhook(request: Request, db: Session = Depends(get_db)):
     except (json.JSONDecodeError, TypeError):
         soft_map = {}
 
+    from . import bounce_audiences
     for ev in events:
         if not isinstance(ev, dict):
             continue
@@ -2254,9 +2302,20 @@ async def sendclean_webhook(request: Request, db: Session = Depends(get_db)):
         if kind not in counts:
             continue
         counts[kind] += 1
-        email = str(ev.get("email") or ev.get("recipient") or "").strip().lower()
+        nested = ev["msg"] if isinstance(ev.get("msg"), dict) else {}
+        email = str(ev.get("email") or ev.get("recipient") or nested.get("email") or "").strip().lower()
         if not email or "@" not in email:
             continue
+        if key and kind in dstat.BOUNCES:
+            xid = _xid_from_event(ev)
+            parsed = open_signal.parse_x_unique_id(xid) if xid else {}
+            slug = parsed.get("slug")
+            if slug and db.query(models.Campaign.id).filter_by(slug=slug).first():
+                existing = db.query(models.DeliveryStatus).filter_by(x_unique_id=xid).first()
+                if existing and existing.status == kind:
+                    continue
+                bounce_audiences.apply_bounce(db, email, xid, kind)
+                dstat._upsert(db, xid, slug, parsed.get("ref") or "", email, kind, kind)
         if kind == "hard_bounce":
             _suppress_and_stop(db, email, "hard_bounce", json.dumps(ev.get("msg") or {})[:200])
             suppressed.append(email)
@@ -3074,36 +3133,77 @@ def ready_campaign(slug: str, db: Session = Depends(get_db)):
 
 
 class EmailsIn(BaseModel):
-    emails: list
+    emails: list[dict]
+    only_ref: str | None = None
+    email_language: Literal["en", "bn", "mixed"] | None = None
 
 
 @router.patch("/campaigns/{slug}/emails", dependencies=[Depends(require_user)])
 def update_emails(slug: str, body: EmailsIn, db: Session = Depends(get_db)):
     """Update email copy (subject, preview_text, body) - set by agent or operator."""
-    c = db.query(models.Campaign).filter(models.Campaign.slug == slug).first()
+    c = db.query(models.Campaign).filter_by(slug=slug).with_for_update().first()
     if not c:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    c.emails_json = body.emails
-    from .copy_engine import locked_cta_url
-    # keep the stored body_html fresh - every edit regenerates the branded design (UI preview + future sends)
-    for e in c.emails_json or []:
-        txt = (e.get("body") or "").strip()
-        if txt:
-            forced_cta = locked_cta_url(
-                c.product, c.title or c.slug, e.get("ref") or f"E{e.get('stage') or 1}",
-            )
-            if forced_cta:
-                e["cta_url"] = forced_cta
-            e["body_html"] = body_to_html(txt, product_key_for(c.product), variant=e.get("journey_phase", 1),
-                                          headline=(e.get("subject") or c.title or "").strip(),
-                                          force_cta_url=forced_cta,
-                                          signer_name=c.sender_name or "")
+    from .custom_email import sanitize, plain_text
+    previous = {row.get("ref") or "E1": row for row in (c.emails_json or [])}
+    if body.only_ref and (
+        body.only_ref not in previous or len(body.emails) != 1
+        or (body.emails[0].get("ref") or "E1") != body.only_ref
+    ):
+        raise HTTPException(status_code=400, detail="Select an existing campaign email to edit.")
+    if body.email_language:
+        c.audience_options = {**(c.audience_options or {}), "email_language": body.email_language}
+    emails = []
+    for incoming in body.emails:
+        e = dict(incoming)
+        confirmed = e.pop("replace_custom_html", False) is True
+        old = previous.get(e.get("ref") or "E1", {})
+        if old.get("custom_html") and not e.get("custom_html") and not confirmed:
+            raise HTTPException(status_code=409, detail="Confirm replacing the saved custom HTML.")
+        if e.get("custom_html"):
+            try:
+                e["custom_html"] = sanitize(e["custom_html"])
+                e["body"] = plain_text(e["custom_html"])
+                e["body_html"] = _final_html(c, e)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            e.pop("custom_html", None)
+            e["body_html"] = _final_html(c, e) if (e.get("body") or "").strip() else ""
+        emails.append(e)
+    if body.only_ref:
+        emails = [emails[0] if (row.get("ref") or "E1") == body.only_ref else row
+                  for row in (c.emails_json or [])]
+    refs = {e.get("ref") or "E1" for e in emails}
+    if any(row.get("custom_html") and ref not in refs for ref, row in previous.items()):
+        raise HTTPException(status_code=409, detail="Remove custom HTML before deleting an email.")
+    c.emails_json = emails
     db.commit()
     return _campaign_dict(c, db)
 
 
+class CustomEmailPreview(BaseModel):
+    html: str
+    ref: str = "E1"
+    preview_text: str = ""
+
+
+@router.post("/campaigns/{slug}/preview-html", dependencies=[Depends(require_user)])
+def preview_custom_email(slug: str, body: CustomEmailPreview, db: Session = Depends(get_db)):
+    c = db.query(models.Campaign).filter_by(slug=slug).first()
+    if not c:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    row = next((e for e in (c.emails_json or []) if (e.get("ref") or "E1") == body.ref), {})
+    try:
+        return {"html": _final_html(c, {**row, "ref": body.ref, "custom_html": body.html,
+                                       "preview_text": body.preview_text})} if body.html.strip() else {"html": ""}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/campaigns/{slug}/generate-copy", dependencies=[Depends(require_user)])
-def generate_copy(slug: str, db: Session = Depends(get_db)):
+def generate_copy(slug: str, db: Session = Depends(get_db), overwrite_html: bool = False,
+                  email_language: Literal["en", "bn", "mixed"] | None = None):
     """Generate subject + preview + body for every email from the product brand copy engine, and save it.
 
     LLM calls run in parallel so a 9-email sequence stays within one serverless
@@ -3112,6 +3212,9 @@ def generate_copy(slug: str, db: Session = Depends(get_db)):
     c = db.query(models.Campaign).filter(models.Campaign.slug == slug).first()
     if not c:
         raise HTTPException(status_code=404, detail="Campaign not found")
+    if any(e.get("custom_html") for e in (c.emails_json or [])) and not overwrite_html:
+        raise HTTPException(status_code=409, detail="Confirm replacing the saved custom HTML before drafting again.")
+    language = email_language or (c.audience_options or {}).get("email_language", "")
     from .copy_engine import generate
     from .llm_providers import get_active_config
     from .trend_intelligence import campaign_trend_context, trend_provenance
@@ -3133,7 +3236,7 @@ def generate_copy(slug: str, db: Session = Depends(get_db)):
         gen = generate(product=c.product, offer=c.offer, sender_name=c.sender_name, stage_focus=focus,
                        audience_name=c.audience_name, email_ref=email_ref, campaign_slug=c.slug,
                        llm_config=llm_config, trend_context=trend_context,
-                       campaign_name=c.title or c.slug)
+                       campaign_name=c.title or c.slug, language=language)
         return {
             "stage": stage,
             "ref": email_ref,
@@ -3196,7 +3299,13 @@ def generate_copy(slug: str, db: Session = Depends(get_db)):
     blank = [r["ref"] for r in written
              if not (r.get("subject") or "").strip() or len((r.get("body") or "").strip()) < 40]
 
-    c.emails_json = written
+    locked = (db.query(models.Campaign).filter_by(slug=slug)
+              .with_for_update().populate_existing().first())
+    if not locked or locked.emails_json != rows:
+        raise HTTPException(status_code=409, detail="This draft changed while the agent was writing. Review it and retry.")
+    if email_language:
+        locked.audience_options = {**(locked.audience_options or {}), "email_language": email_language}
+    locked.emails_json = written
     db.add(models.Job(
         job_type="qa",
         title=f"Copy {'incomplete' if blank else 'generated'} · {c.slug}",
@@ -3495,7 +3604,8 @@ def sequence_activity(slug: str, db: Session = Depends(get_db)):
                      "emails": sum(len(st.get("emails") or []) for st in (s.stages_json or []))},
         "sends": [{"slug": c.slug, "title": c.title, "status": c.status,
                    "emails": len(c.emails_json or []),
-                   "ready": all(len((e.get("body") or "").strip()) >= 40 for e in (c.emails_json or []))}
+                   "ready": all(e.get("custom_html") or len((e.get("body") or "").strip()) >= 40
+                                for e in (c.emails_json or []))}
                   for c in campaigns],
         "totals": {
             "enrolled": len(enrollments),
@@ -4575,6 +4685,12 @@ def llm_selfcheck(db: Session = Depends(get_db)):
     ))
     db.commit()
     return result
+
+
+@router.get("/settings/delivery-metrics", dependencies=[Depends(require_user)])
+def delivery_metric_details(db: Session = Depends(get_db)):
+    totals = _delivery_totals(db)
+    return {**totals, "delivered_plus_unknown": totals["delivered"] + totals["delivery_unknown"]}
 
 
 @router.get("/settings", dependencies=[Depends(require_user)])

@@ -583,6 +583,56 @@ def audience_contacts(audience_id: int, tags: str = "", tag_match: str = "any", 
             "contacts": out_rows}
 
 
+class BouncePreference(BaseModel):
+    enabled: bool
+
+
+class BounceRestore(BaseModel):
+    email: str
+
+
+@router.get("/audiences/{audience_id}/bounce-protection", dependencies=[Depends(require_user)])
+def audience_bounce_protection(audience_id: int, db: Session = Depends(get_db)):
+    from . import bounce_audiences as guard
+    _audience_or_404(db, audience_id)
+    setting = db.query(models.Setting).filter_by(key=f"{guard.PREFIX}{audience_id}").first()
+    entries = guard.blocked_query(db, audience_id).order_by(models.AudienceBounceBlock.email).all()
+    return {"enabled": bool(setting and setting.value == "true"),
+            "blocked": [{"email": r.email, "reason": r.reason, "at": r.blocked_at} for r in entries]}
+
+
+@router.patch("/audiences/{audience_id}/bounce-protection", dependencies=[Depends(require_user)])
+def set_audience_bounce_protection(audience_id: int, body: BouncePreference, db: Session = Depends(get_db)):
+    from . import bounce_audiences as guard
+    _audience_or_404(db, audience_id)
+    guard.lock_audience(db, audience_id)
+    key = f"{guard.PREFIX}{audience_id}"
+    setting = db.query(models.Setting).filter_by(key=key).first()
+    if not setting:
+        setting = models.Setting(key=key)
+        db.add(setting)
+    setting.value = "true" if body.enabled else "false"
+    db.commit()
+    return audience_bounce_protection(audience_id, db)
+
+
+@router.post("/audiences/{audience_id}/bounce-restore", dependencies=[Depends(require_user)])
+def restore_audience_bounce(audience_id: int, body: BounceRestore, db: Session = Depends(get_db),
+                            actor=Depends(require_user)):
+    from . import bounce_audiences as guard
+    _audience_or_404(db, audience_id)
+    guard.lock_audience(db, audience_id)
+    row = db.get(models.AudienceBounceBlock, (audience_id, _clean(body.email)))
+    if not row or row.restored_at:
+        raise HTTPException(status_code=404, detail="Active audience block not found")
+    row.restored_at = _stamp()
+    db.add(models.Job(job_type="audit", title="Audience bounce block restored",
+                      detail=f"{row.email} · audience {audience_id} · restored by {actor.email}",
+                      status="done", created_at=_stamp()))
+    db.commit()
+    return {"ok": True}
+
+
 @router.post("/audiences/{audience_id}/contacts", dependencies=[Depends(require_user)])
 def add_audience_contacts(audience_id: int, body: ContactsIn, db: Session = Depends(get_db)):
     a = _audience_or_404(db, audience_id)
@@ -605,6 +655,10 @@ def add_audience_contacts(audience_id: int, body: ContactsIn, db: Session = Depe
     if not pairs:
         raise HTTPException(status_code=400, detail="No valid contacts supplied")
 
+    from . import bounce_audiences as guard
+    guard.lock_audience(db, a.id)
+    blocked = guard.blocked_emails(db, a.id, unique)
+    pairs = [(email, name) for email, name in pairs if email not in blocked]
     emails = [email for email, _ in pairs]
     existing = {
         contact.email: contact
@@ -676,7 +730,8 @@ def add_audience_contacts(audience_id: int, body: ContactsIn, db: Session = Depe
 
     db.commit()
     return {"ok": True, "audience": a.name, "added": added, "updated": updated,
-            "already_members": skipped, "invalid": bad, "verification": verification,
+            "already_members": skipped, "invalid": bad, "bounce_blocked": sorted(blocked),
+            "verification": verification,
             "usable": len(member_emails(db, a.id))}
 
 

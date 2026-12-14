@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import LoadingState from "../../components/LoadingState";
 import AppShell from "../../components/AppShell";
 import TagSelect from "../../components/TagSelect";
 import { usePager, Pager } from "../../components/Pagination";
@@ -63,6 +64,7 @@ export default function SequencesPage() {
   const [health, setHealth] = useState(null);
 
   function load() {
+    setError("");
     return Promise.all([
       api.sequenceOverview(),
       api.sequenceSelfCheck().catch(() => null),
@@ -400,7 +402,7 @@ export default function SequencesPage() {
           </div>
         )}
       </div>
-      {!data && !error && <div className="loading"><span className="spinner" /> Loading sequences…</div>}
+      {!data && !error && <LoadingState label="Loading sequences…" />}
 
       {data && (
         <>

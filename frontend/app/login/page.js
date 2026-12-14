@@ -38,31 +38,33 @@ export default function LoginPage() {
           </div>
         </div>
         <div>
-          <h2>Welcome back, operator.</h2>
-          <p>Your autonomous email orchestrator is standing by. Review, approve, launch - everything from one control plane.</p>
+          <h2>Manage your email campaigns in one place.</h2>
+          <p>Build audiences, draft emails and follow every send from your workspace.</p>
         </div>
-        <div className="status-line">Agent status: <b>Online</b> · Asia/Dhaka</div>
       </div>
-      <div className="login-form">
-        <h3>Sign in</h3>
-        <form onSubmit={submit} style={{ display: "grid", gap: 14 }}>
-          <div className="field">
-            <label>Email</label>
-            <input className="input" type="email" placeholder="you@ibos.io" value={email} onChange={(e) => setEmail(e.target.value)} required />
-          </div>
-          <div className="field">
-            <label>Password</label>
-            <input className="input" type="password" placeholder="••••••••" value={password} onChange={(e) => setPassword(e.target.value)} required />
-          </div>
-          {error && <div className="note n-warn" style={{ marginTop: 0 }}>⚠ {error}</div>}
-          <button className="btn btn-primary btn-lg" disabled={busy} style={{ marginTop: 6 }}>
-            {busy ? "Signing in…" : "Enter Control Plane"}
-          </button>
-          <div style={{ textAlign: "center", fontSize: 12.5, color: "var(--ink-3)" }}>
-            Demo: admin@sendwise.io · admin123
-          </div>
-        </form>
-      </div>
+      <main className="login-form">
+        <div className="login-card">
+          <Logo size={40} />
+          <h1>Sign in to Sendwise</h1>
+          <p>Use your workspace account to continue.</p>
+          <form onSubmit={submit} className="stack">
+            <div className="field">
+              <label htmlFor="login-email">Email</label>
+              <input id="login-email" className="input" type="email" autoComplete="username"
+                placeholder="you@company.com" value={email} onChange={(e) => setEmail(e.target.value)} required />
+            </div>
+            <div className="field">
+              <label htmlFor="login-password">Password</label>
+              <input id="login-password" className="input" type="password" autoComplete="current-password"
+                value={password} onChange={(e) => setPassword(e.target.value)} required />
+            </div>
+            {error && <div className="note n-warn" role="alert" style={{ marginTop: 0 }}>{error}</div>}
+            <button className="btn btn-primary btn-lg" disabled={busy}>
+              {busy ? "Signing in…" : "Sign in"}
+            </button>
+          </form>
+        </div>
+      </main>
     </div>
   );
 }

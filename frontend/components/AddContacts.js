@@ -101,9 +101,10 @@ function parseCsv(text) {
   }).filter((row) => row.name || row.email);
 }
 
-function prepareRows(rows) {
+function prepareRows(rows, bounceBlocks = new Set()) {
   const seen = new Set();
   const valid = [];
+  const blocked = [];
   let duplicates = 0;
   let invalid = 0;
   (rows || []).forEach((row) => {
@@ -117,9 +118,13 @@ function prepareRows(rows) {
       return;
     }
     seen.add(email);
+    if (bounceBlocks.has(email)) {
+      blocked.push(email);
+      return;
+    }
     valid.push({ name: String(row.name || "").trim(), email });
   });
-  return { valid, duplicates, invalid };
+  return { valid, duplicates, invalid, blocked };
 }
 
 function ImportPreview({ preview, rows, emptyText }) {
@@ -129,8 +134,14 @@ function ImportPreview({ preview, rows, emptyText }) {
       <div className="audience-sheet-summary">
         <span className="badge b-success">{preview.valid.length} ready</span>
         {preview.duplicates ? <span className="badge b-warn">{preview.duplicates} duplicate</span> : null}
+        {preview.blocked.length ? <span className="badge b-danger">{preview.blocked.length} blocked due to bounce</span> : null}
         {preview.invalid ? <span className="badge b-danger">{preview.invalid} invalid</span> : null}
       </div>
+      {preview.blocked.length > 0 && (
+        <details><summary>View blocked email addresses</summary><ul>
+          {preview.blocked.map((email) => <li key={email}>{email}</li>)}
+        </ul></details>
+      )}
       <div className="audience-import-preview">
         <table className="t">
           <thead><tr><th>#</th><th>Name</th><th>Email</th><th>Status</th></tr></thead>
@@ -138,12 +149,13 @@ function ImportPreview({ preview, rows, emptyText }) {
             {rows.slice(0, 12).map((row, index) => {
               const email = cleanEmail(row.email);
               const valid = EMAIL_RE.test(email);
+              const blocked = preview.blocked.includes(email);
               return (
                 <tr key={`${email}-${index}`}>
                   <td className="mono">{index + 1}</td>
                   <td>{row.name || <span className="hint">No name</span>}</td>
                   <td className="mono">{email || <span className="hint">Missing</span>}</td>
-                  <td><span className={`badge ${valid ? "b-success" : "b-danger"}`}>{valid ? "ready" : "invalid"}</span></td>
+                  <td><span className={`badge ${valid && !blocked ? "b-success" : "b-danger"}`}>{blocked ? "Blocked due to bounce" : valid ? "ready" : "invalid"}</span></td>
                 </tr>
               );
             })}
@@ -155,7 +167,7 @@ function ImportPreview({ preview, rows, emptyText }) {
   );
 }
 
-export default function AddContacts({ audienceId, tagOptions = [], onAdded, disabled = false }) {
+export default function AddContacts({ audienceId, tagOptions = [], onAdded, disabled = false, bounceBlocks }) {
   const rowId = useRef(1);
   const requestId = useRef(0);
   function blankRow() {
@@ -177,8 +189,9 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
   const [csvRows, setCsvRows] = useState([]);
   const [csvName, setCsvName] = useState("");
   const [csvError, setCsvError] = useState("");
-  const quickPreview = useMemo(() => prepareRows(parseSheetPaste(quickText)), [quickText]);
-  const csvPreview = useMemo(() => prepareRows(csvRows), [csvRows]);
+  const bounced = useMemo(() => new Set((bounceBlocks || []).map((b) => b.email)), [bounceBlocks]);
+  const quickPreview = useMemo(() => prepareRows(parseSheetPaste(quickText), bounced), [quickText, bounced]);
+  const csvPreview = useMemo(() => prepareRows(csvRows, bounced), [csvRows, bounced]);
 
   const enteredRows = useMemo(
     () => sheetRows
@@ -198,6 +211,7 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
         ? "duplicate"
         : !syntaxOk
           ? "invalid"
+          : bounced.has(row.email) ? "bounce-blocked"
           : verdict
             ? verdict.status
             : "checking";
@@ -206,11 +220,11 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
         syntaxOk,
         duplicate,
         status,
-        reason: verdict?.reason || "",
-        blocked: isBlocked(status),
+        reason: status === "bounce-blocked" ? "Blocked due to bounce" : verdict?.reason || "",
+        blocked: status === "bounce-blocked" || isBlocked(status),
       };
     });
-  }, [enteredRows, verdicts]);
+  }, [enteredRows, verdicts, bounced]);
 
   const pending = useMemo(() =>
     decorated
@@ -255,7 +269,7 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
   const riskyCount = decorated.filter((row) => row.status === "disposable" || row.status === "role").length;
   const stillChecking = decorated.some((row) => row.status === "checking");
   const willAdd = decorated.filter((row) =>
-    row.syntaxOk && !row.duplicate && (!skipBlocked || !row.blocked),
+    row.syntaxOk && !row.duplicate && !bounced.has(cleanEmail(row.email)) && (!skipBlocked || !row.blocked),
   );
 
   function reset() {
@@ -328,7 +342,7 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
   }
 
   async function saveRows(rows, source = "manual") {
-    const prepared = prepareRows(rows);
+    const prepared = prepareRows(rows, bounced);
     if (!prepared.valid.length) {
       setError("No valid email addresses found");
       return;
@@ -551,6 +565,7 @@ export default function AddContacts({ audienceId, tagOptions = [], onAdded, disa
             <b>{result.added} contact{result.added !== 1 ? "s" : ""} added</b>
             {result.updated ? ` · ${result.updated} updated` : ""}
             {result.already_members ? ` · ${result.already_members} already in this audience` : ""}
+            {result.bounce_blocked?.length ? ` · ${result.bounce_blocked.length} blocked due to bounce` : ""}
             {result.invalid?.length ? ` · ${result.invalid.length} unreadable skipped` : ""}
           </span>
         </div>

@@ -1,22 +1,26 @@
-export default function KpiCard({ kpi }) {
-  // Only three outcomes are a grade: pass / warn / fail. Everything else is a state,
-  // not a verdict - an "info" ceiling and a "pending" no-data card must not borrow the
-  // red of a failure. Mapping every non-pass to BLOCK (the old behaviour) is why the
-  // open-rate ceiling showed up as BLOCK.
-  const FLAG = {
-    pass: { cls: "f-pass", label: "PASS", tone: "ok" },
-    warn: { cls: "f-warn", label: "WATCH", tone: "warn" },
-    fail: { cls: "f-block", label: "BLOCK", tone: "bad" },
-    info: { cls: "f-info", label: "INFO", tone: "info" },
-    pending: { cls: "f-pending", label: "PENDING", tone: "pending" },
-  };
-  const f = FLAG[kpi.status] || FLAG.pending;
+import { Activity, CircleAlert, CircleCheck, Clock3, Eye, Info, MailCheck, MousePointer2, Send } from "lucide-react";
+
+const SIGNALS = { delivery: MailCheck, bounce: CircleAlert, open: Eye, clicks: MousePointer2, unsub: Send };
+const FLAGS = {
+  pass: { cls: "f-pass", label: "Pass", tone: "ok", Icon: CircleCheck },
+  warn: { cls: "f-warn", label: "Watch", tone: "warn", Icon: CircleAlert },
+  fail: { cls: "f-block", label: "Block", tone: "bad", Icon: CircleAlert },
+  info: { cls: "f-info", label: "Info", tone: "info", Icon: Info },
+  pending: { cls: "f-pending", label: "Pending", tone: "pending", Icon: Clock3 },
+};
+
+export default function KpiCard({ kpi, icon }) {
+  const Icon = icon || SIGNALS[kpi.icon] || Activity;
+  const f = FLAGS[kpi.status];
   return (
-    <div className={`kpi ${f.tone}`}>
-      <div className="k-label">{kpi.label}</div>
+    <div className={"kpi " + (f?.tone || "")}>
+      <div className="metric-heading">
+        <span className="metric-icon"><Icon aria-hidden="true" /></span>
+        <div className="k-label">{kpi.label}</div>
+      </div>
       <div className="k-value">{kpi.value}</div>
-      <div className="k-sub">{kpi.sub}</div>
-      <span className={`k-flag ${f.cls}`}>{f.label}</span>
+      {kpi.sub && <div className="k-sub">{kpi.sub}</div>}
+      {f && <span className={"k-flag " + f.cls}><f.Icon size={12} aria-hidden="true" />{f.label}</span>}
     </div>
   );
 }

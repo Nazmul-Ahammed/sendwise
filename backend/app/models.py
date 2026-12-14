@@ -386,3 +386,19 @@ class DeliveryStatus(Base):
     status = Column(String, default="", index=True)
     raw_status = Column(String, default="")
     checked_at = Column(String, default="")
+
+
+class AudienceBounceBlock(Base):
+    __tablename__ = "audience_bounce_blocks"
+    audience_id = Column(Integer, primary_key=True)
+    email = Column(String, primary_key=True)
+    reason = Column(String, nullable=False)
+    blocked_at = Column(String, nullable=False)
+    restored_at = Column(String, default="", nullable=False)
+
+
+class AudienceBounceEvent(Base):
+    __tablename__ = "audience_bounce_events"
+    audience_id = Column(Integer, primary_key=True)
+    email = Column(String, primary_key=True)
+    xid = Column(String, primary_key=True)

@@ -78,17 +78,19 @@ async function request(path, options = {}) {
 
 export const api = {
   login: (email, password) => request("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }),
-  dashboard: () => request("/api/dashboard"),
+  dashboard: ({ overview, signal } = {}) => request(overview ? "/api/dashboard?view=overview" : "/api/dashboard", { signal }),
+  deliveryMetricDetails: () => request("/api/settings/delivery-metrics"),
   campaigns: () => request("/api/campaigns"),
-  sendsPage: (page, filter, signal) =>
-    request(`/api/campaigns?view=list&page=${page}&status_filter=${encodeURIComponent(filter)}`, { signal }),
+  campaignPicker: (signal) => request("/api/campaigns?view=picker", { signal }),
+  sendsPage: (page, filter, signal, query = "") =>
+    request(`/api/campaigns?view=list&page=${page}&status_filter=${encodeURIComponent(filter)}&q=${encodeURIComponent(query)}`, { signal }),
   sendsMetrics: (slugs, signal) => slugs.length
     ? request(`/api/campaigns/list-metrics?slugs=${encodeURIComponent(slugs.join(","))}`, { signal })
     : Promise.resolve({}),
   campaign: (slug) => request(`/api/campaigns/${slug}`),
   campaignDeliveryReport: (slug) => request(`/api/campaigns/${slug}/delivery-report`),
   // Realtime per-recipient engagement, filled by the provider webhook.
-  campaignEngagement: (slug) => request(`/api/campaigns/${slug}/engagement`),
+  campaignEngagement: (slug, signal) => request(`/api/campaigns/${slug}/engagement`, { signal }),
   // Click map: the sent HTML plus per-link click counts, ready to be overlaid.
   campaignClickmap: (slug) => request(`/api/campaigns/${slug}/clickmap`),
   syncCampaignEngagement: (slug) =>
@@ -113,9 +115,11 @@ export const api = {
   deleteCampaign: (slug) => request(`/api/campaigns/${slug}`, { method: "DELETE" }),
   approve: (slug) => request(`/api/campaigns/${slug}/approve`, { method: "POST" }),
   ready: (slug) => request(`/api/campaigns/${slug}/ready`, { method: "POST" }),
-  generateCopy: (slug) => request(`/api/campaigns/${slug}/generate-copy`, { method: "POST" }),
+  generateCopy: (slug, { language = "", overwrite = false } = {}) =>
+    request(`/api/campaigns/${slug}/generate-copy?${new URLSearchParams({ ...(language ? { email_language: language } : {}), overwrite_html: String(overwrite) })}`, { method: "POST" }),
+  previewEmailHtml: (slug, data) => request(`/api/campaigns/${slug}/preview-html`, { method: "POST", body: JSON.stringify(data) }),
   sendTest: (slug) => request(`/api/campaigns/${slug}/send-test`, { method: "POST" }),
-  updateEmails: (slug, emails) => request(`/api/campaigns/${slug}/emails`, { method: "PATCH", body: JSON.stringify({ emails }) }),
+  updateEmails: (slug, emails, options = {}) => request(`/api/campaigns/${slug}/emails`, { method: "PATCH", body: JSON.stringify({ emails, ...options }) }),
   launch: (slug) => request(`/api/campaigns/${slug}/launch`, { method: "POST" }),
   pause: (slug) => request(`/api/campaigns/${slug}/pause`, { method: "POST" }),
   emailProviderStatus: () => request("/api/email-provider/status"),
@@ -157,6 +161,9 @@ export const api = {
     const inventory = includeTags ? "" : "&include_tags=false";
     return request(`/api/audiences/${id}/contacts?tags=${encodeURIComponent(t)}&tag_match=${encodeURIComponent(tagMatch)}${search}${paging}${inventory}`, { signal });
   },
+  audienceBounceProtection: (id) => request(`/api/audiences/${id}/bounce-protection`),
+  setAudienceBounceProtection: (id, enabled) => request(`/api/audiences/${id}/bounce-protection`, { method: "PATCH", body: JSON.stringify({ enabled }) }),
+  restoreAudienceBounce: (id, email) => request(`/api/audiences/${id}/bounce-restore`, { method: "POST", body: JSON.stringify({ email }) }),
   addAudienceContacts: (id, payload) => request(`/api/audiences/${id}/contacts`, { method: "POST", body: JSON.stringify(payload) }),
   removeAudienceContacts: (id, payload) => request(`/api/audiences/${id}/contacts/remove`, { method: "POST", body: JSON.stringify(payload) }),
   // Everyone who asked not to be emailed again, plus list-membership cleanup.

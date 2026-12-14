@@ -3,6 +3,7 @@
 import { Fragment, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+import CustomEmailEditor from "../../../components/CustomEmailEditor";
 import AppShell from "../../../components/AppShell";
 import { StatusBadge } from "../../../components/Badge";
 import GateList from "../../../components/GateList";
@@ -351,7 +352,7 @@ export default function CampaignDetailPage() {
                 <div className="card">
                   <div className="card-h">
                     <h3>HTML preview - {selEmail?.ref || `Stage ${selEmail?.stage ?? 1}`}</h3>
-                    <span className="hint">{selEmail?.source?.startsWith("brand_docs") ? "source: brand-docs/" + selEmail.source.replace("brand_docs/", "") : "branded HTML - body = source of truth"}</span>
+                    <span className="hint">{selEmail?.source?.startsWith("brand_docs") ? "source: brand-docs/" + selEmail.source.replace("brand_docs/", "") : "saved email HTML"}</span>
                   </div>
                   <div style={{ fontFamily: "var(--mono)", fontSize: 12, color: "var(--ink-3)", marginBottom: 10 }}>
                     {selEmail?.subject ? `Subject: ${selEmail.subject}` : "Subject: (draft korte hobe)"} · {campaign.sender_name} &lt;{campaign.sender_email}&gt;
@@ -361,6 +362,10 @@ export default function CampaignDetailPage() {
                       <span><b>Journey:</b> {selEmail.journey_name} · <b>CTA:</b> {selEmail.cta_label || "auto"}</span>
                     </div>
                   )}
+                  {selEmail && (
+                    <CustomEmailEditor key={selEmail.ref || selEmail.stage} campaign={campaign}
+                      email={selEmail} onSaved={setCampaign} />
+                  )}
                   {html ? (
                     <iframe title={`HTML preview ${selEmail.ref || selEmail.stage}`} srcDoc={previewHtml(html)} style={{ width: "100%", height: 520, border: "1px solid var(--border)", borderRadius: "var(--radius)", background: "#F6F4FB" }} sandbox="" />
                   ) : (
@@ -369,7 +374,7 @@ export default function CampaignDetailPage() {
                     </div>
                   )}
                   <div className="note n-info" style={{ marginTop: 12 }}>
-                    <span>Send hobe <b>always branded HTML</b> (email-writing-skill-v4 · Section 0) - brand header, colors, bullets, CTA + unique UTM. {campaign.product}</span>
+                    <span>The saved email design is used at send time. Sendwise applies CTA links, tracking and unsubscribe.</span>
                   </div>
                 </div>
               </div>

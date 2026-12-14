@@ -209,7 +209,7 @@ def locked_cta_url(product, campaign_name, email_ref="E1", purpose="cta",
     return _utm_url(cfg["cta_url"], campaign_name, email_ref, purpose, position)
 
 
-def _normalize_llm_body(body, subject, preview, signer, cta, cta_url, greeting="Hi there,"):
+def _normalize_llm_body(body, subject, preview, signer, cta, cta_url, greeting="Hi there,", signoff="Best regards,"):
     """Enforce Sendwise structure even when a provider returns imperfect copy."""
     text = str(body or "").replace("\r\n", "\n").strip()
     clean = []
@@ -224,28 +224,30 @@ def _normalize_llm_body(body, subject, preview, signer, cta, cta_url, greeting="
         clean.append(line.rstrip())
     text = "\n".join(clean).strip()
     # Remove any provider-written signoff so one canonical signoff remains last.
-    text = re.split(r"\n\s*(?:Best regards|Regards|Sincerely|Kind regards),?\s*\n", text,
+    text = re.split(r"\n\s*(?:Best regards|Regards|Sincerely|Kind regards|শুভেচ্ছান্তে|শুভেচ্ছাসহ|ধন্যবাদ),?\s*\n", text,
                     maxsplit=1, flags=re.I)[0].strip()
     first = next((x.strip().lower() for x in text.splitlines() if x.strip()), "")
-    if first.startswith(("hi,", "hi there,", "hello,", "হ্যালো,")):
+    if first.startswith(("hi,", "hi there,", "hello,", "হ্যালো,", "নমস্কার,")):
         body_lines = text.splitlines()
         first_idx = next((i for i, value in enumerate(body_lines) if value.strip()), 0)
         del body_lines[first_idx]
         text = "\n".join(body_lines).strip()
     text = greeting + "\n\n" + text
     text = text.rstrip() + f"\n\n{cta} → {cta_url}"
-    return text.rstrip() + f"\n\nBest regards,\n{signer}"
+    return text.rstrip() + f"\n\n{signoff}\n{signer}"
 
 
 def _llm_generate(cfg, product, offer, sender_name, stage_focus, audience_name,
                   email_ref, campaign_slug, cta_label, cta_url, journey_name, greeting,
                   llm_config=None, skill_context=None, trend_context=None,
-                  campaign_requirements=""):
+                  campaign_requirements="", language=""):
     """Call the active provider. Any error returns None so rule-based copy remains available."""
     if not llm_config:
         return None
+    from . import email_language as loc
     signer = (sender_name or cfg["name"]).strip()
     bangla = _is_bangla(cfg)
+    signoff = loc.signoff(language)
     ctx_block = ""
     if skill_context:
         ctx_block = (
@@ -279,6 +281,7 @@ def _llm_generate(cfg, product, offer, sender_name, stage_focus, audience_name,
         f"- Solution: {cfg['solution']}\n- Proof: {cfg['proof']}\n"
         f"- CTA label: {cta_label}\n- CTA URL: {cta_url}\n"
         f"{ctx_block}{trend_block}{campaign_requirements}"
+        f"Language mode: {loc.LANGUAGE_GUIDANCE.get(language, 'Preserve the existing brand language.')}\n"
         "Return ONLY JSON: {\"subject\":\"...\",\"preview_text\":\"...\",\"body\":\"...\"}.\n"
         "Rules: Generate your own creative angle, hook, story and subject that fit this journey "
         f"stage ({journey_name}) - write fresh copy, never repeat the provided hook/problem/solution "
@@ -288,7 +291,7 @@ def _llm_generate(cfg, product, offer, sender_name, stage_focus, audience_name,
         f"complements the subject. Body begins with exactly '{greeting}' even when the body language is "
         "Bangla. One clear job, practical, credible, concise. Use '- ' bullet lines where useful. Put "
         f"one short CTA line exactly like '{cta_label} → {cta_url}' before the signoff. End body with "
-        f"'Best regards,' and '{signer}'. Do not output HTML; Sendwise will render the branded HTML.\n"
+        f"'{signoff}' and '{signer}'. Do not output HTML; Sendwise will render the branded HTML.\n"
         f"Sequence differentiation (skill v4 §0.6.1): this is '{journey_name}'. Introduce a GENUINELY "
         f"different angle than sibling emails - a different pain point, message, story or value proposition - "
         f"never just reword the same pitch. Match the angle to this journey stage, not to another email."
@@ -300,11 +303,13 @@ def _llm_generate(cfg, product, offer, sender_name, stage_focus, audience_name,
         preview = str(out.get("preview_text") or "").strip().replace("\n", " ")[:150]
         if not subject or not preview or not out.get("body"):
             return None
+        if not loc.matches_language({"subject": subject, "preview_text": preview, "body": str(out.get("body") or "")}, language):
+            return None
         return {
             "subject": subject,
             "preview_text": preview,
             "body": _normalize_llm_body(out.get("body"), subject, preview, signer,
-                                        cta_label, cta_url, greeting=greeting),
+                                        cta_label, cta_url, greeting=greeting, signoff=signoff),
         }
     except Exception:  # noqa: BLE001
         return None
@@ -746,7 +751,8 @@ def _strip_certainty_claims(text):
 
 def generate(product, offer="", sender_name="", stage_focus="", audience_name="",
              email_ref="E1", campaign_slug="campaign", llm_config=None, trend_context=None,
-             campaign_name=None):
+             campaign_name=None, language=""):
+    from . import email_language as loc
     key = product_key(product)
     # Standing author instruction: every Turbo Guard email carries the coffee offer. A
     # campaign created in the UI starts with an empty Offer field, and an empty offer
@@ -777,7 +783,7 @@ def generate(product, offer="", sender_name="", stage_focus="", audience_name=""
     n = _ref_no(email_ref)                       # 1-based position in the sequence
     generic = (stage_focus or "").strip() in ("", "Single Email", "A quick update")
     role = "intro" if generic else _role_of(stage_focus)
-    bn = _is_bangla(cfg)
+    bn = language in ("bn", "mixed") if language else _is_bangla(cfg)
     phase = _journey_phase(n, generic=generic, offer=offer)
     journey = JOURNEY[phase]
     subject = _subject_for(cfg, role, n, bn)
@@ -812,22 +818,25 @@ def generate(product, offer="", sender_name="", stage_focus="", audience_name=""
                  else cta_spec.format(name=cfg["name"]) if cta_spec else cfg.get("cta") or "Learn more")
     if key == "turbo_guard":
         cta_label = "Get Pro For US$5.55" if coffee_campaign else cfg["cta"]
+    if language in ("bn", "mixed"):
+        subject, preview, blocks, cta_label = loc.localized_copy(key, cfg["name"], n, language, bool(campaign_email))
     cta_url = _utm_url(cfg["cta_url"], campaign_name or campaign_slug,
                        email_ref, journey["purpose"])
     signer = (sender_name or cfg["name"]).strip()
     body_paras = "\n\n".join(b.rstrip() for b in blocks)
-    greeting = "Hi there," if phase % 2 else "Hi,"
+    greeting = loc.greeting(language) if language in ("bn", "mixed") else ("Hi there," if phase % 2 else "Hi,")
     body = (
         f"{greeting}\n\n{body_paras}\n\n"
         f"{cta_label} → {cta_url}\n\n"
-        f"Best regards,\n{signer}"
+        f"{loc.signoff(language)}\n{signer}"
     )
     # Optional: real LLM copy when LLM_API_KEY is configured (falls back to rule-based on any failure)
     campaign_requirements = _turbo_guard_campaign_requirements(n) if coffee_campaign else ""
     llm = _llm_generate(cfg, product, offer, sender_name, stage_focus, audience_name,
                         email_ref, campaign_slug, cta_label, cta_url, journey["name"], greeting,
                         llm_config=llm_config, skill_context=skill_context,
-                        trend_context=trend_context, campaign_requirements=campaign_requirements)
+                        trend_context=trend_context, campaign_requirements=campaign_requirements,
+                        language=language)
     if llm and key == "turbo_guard" and _unsafe_turbo_guard_copy(
         llm.get("subject"), llm.get("preview_text"), llm.get("body")
     ):
@@ -854,7 +863,7 @@ def generate(product, offer="", sender_name="", stage_focus="", audience_name=""
         "preview_text": preview,
         "body": body,
         "body_html": body_to_html(body, product_key(product), variant=phase, headline=subject,
-                                  signer_name=sender_name),
+                                  signer_name=sender_name, language=language),
         "cta_url": cta_url,
         "cta_label": cta_label,
         "product_name": cfg["name"],
