@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Literal
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Header, Request
@@ -2763,19 +2764,47 @@ def _anchors_in(html):
     return out
 
 
+def _legacy_cta_matches(url, canonical):
+    """Match old tracking URLs to the current CTA only on the same product page."""
+    try:
+        old, current = urlsplit(url), urlsplit(canonical)
+    except ValueError:
+        return False
+    if (old.scheme, old.netloc, old.path) != (current.scheme, current.netloc, current.path):
+        return False
+    if old.fragment and old.fragment != current.fragment:
+        return False
+    current_params = parse_qs(current.query, keep_blank_values=True)
+    old_params = parse_qs(old.query, keep_blank_values=True)
+    return all(current_params.get(key) == values for key, values in old_params.items())
+
+
+def _is_campaign_cta(url, canonical):
+    if url == canonical:
+        return True
+    # Custom HTML may contain labeled buttons with distinct utm_content values.
+    try:
+        parts, approved = urlsplit(url), urlsplit(canonical)
+    except ValueError:
+        return False
+    actual = parse_qs(parts.query)
+    expected = parse_qs(approved.query)
+    content = actual.pop("utm_content", [])
+    expected_content = expected.pop("utm_content")[0]
+    custom_prefix = expected_content.split("_", 1)[0] + "_custom_"
+    return (
+        parts._replace(query="") == approved._replace(query="")
+        and actual == expected
+        and len(content) == 1
+        and re.fullmatch(re.escape(custom_prefix) + r"[1-9][0-9]*_cta", content[0]) is not None
+    )
+
+
 @router.get("/campaigns/{slug}/clickmap", dependencies=[Depends(require_user)])
 def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
-    """Where inside the email people clicked - a click map over this app's own tracker.
+    """Report clicks against current email links and preserve historical event targets."""
+    from .copy_engine import locked_cta_url
 
-    A click count says how many; a click map says which part of the message drew them.
-    Every click stores the link it was headed for, so those targets are grouped back onto
-    the anchors of the rendered email and returned together. The UI overlays the counts on
-    the message, the way Mailchimp's click map does.
-
-    The HTML is rebuilt with `_final_html`, the exact function the send path uses, so the
-    links drawn here are the links that were sent - copy edited after the fact cannot move
-    a click onto a button nobody received.
-    """
     c = db.query(models.Campaign).filter(models.Campaign.slug == slug).first()
     if not c:
         raise HTTPException(status_code=404, detail="Campaign not found")
@@ -2792,13 +2821,14 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
     for ev in events:
         url = unescape(str((ev.raw_json or {}).get("target") or "")).strip()
         if not url:
-            continue  # a provider-synced click: it has a count but names no link
+            continue
         ref = (ev.ref or "").upper() or "E1"
         who = (ev.email or "").lower()
         cell = per_ref.setdefault(ref, {}).setdefault(url, {"clicks": 0, "clickers": set()})
         cell["clicks"] += 1
-        cell["clickers"].add(who)
-        all_clickers.add(who)
+        if who:
+            cell["clickers"].add(who)
+            all_clickers.add(who)
 
     emails_out = []
     for e in (c.emails_json or []):
@@ -2813,25 +2843,36 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
         counts = per_ref.get(ref, {})
         anchors = _anchors_in(html)
 
-        links = []
-        for url, a in anchors.items():
-            cell = counts.get(url) or {}
-            links.append({
-                "url": url,
-                "text": a["text"],
-                "occurrences": a["occurrences"],
-                "clickable": a["clickable"],
-                "clicks": int(cell.get("clicks") or 0),
-                "unique_clickers": len(cell.get("clickers") or ()),
-            })
-        # A click can name a link the current copy no longer holds (the email was edited
-        # after the send). Still reported, so the map never hides a real click.
+        canonical = locked_cta_url(c.product, c.title or c.slug, ref)
+        display_anchors = {
+            url: anchor for url, anchor in anchors.items()
+            if anchor["clickable"] and anchor["text"] and url.startswith(("https://", "http://"))
+            and (not canonical or _is_campaign_cta(url, canonical))
+        }
+        # A legacy target can map to a button only when exactly one current CTA matches.
+        # Keep the original event target and count any ambiguous clicks in the summary.
+        by_link = {url: {"clicks": 0, "clickers": set(), "historical_clicks": 0}
+                   for url in display_anchors}
         for url, cell in counts.items():
-            if url in anchors:
+            target = url if url in by_link else None
+            if target is None and canonical:
+                matches = [href for href in by_link if _legacy_cta_matches(url, href)]
+                if len(matches) == 1:
+                    target = matches[0]
+            if target is None:
                 continue
-            links.append({"url": url, "text": "", "occurrences": 0, "clickable": True,
-                          "clicks": int(cell["clicks"]),
-                          "unique_clickers": len(cell["clickers"]), "orphan": True})
+            row = by_link[target]
+            row["clicks"] += cell["clicks"]
+            row["clickers"].update(cell["clickers"])
+            if target != url:
+                row["historical_clicks"] += cell["clicks"]
+
+        links = [{
+            **anchor,
+            "clicks": by_link[url]["clicks"],
+            "unique_clickers": len(by_link[url]["clickers"]),
+            "historical_clicks": by_link[url]["historical_clicks"],
+        } for url, anchor in display_anchors.items()]
 
         links.sort(key=lambda l: (-l["clicks"], l["url"]))
         clickers = set()
@@ -2841,14 +2882,14 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
             "ref": ref,
             "name": e.get("name") or "",
             "subject": e.get("subject") or "",
-            "clicks": sum(l["clicks"] for l in links),
+            "clicks": sum(cell["clicks"] for cell in counts.values()),
             "unique_clickers": len(clickers),
             "max_clicks": max((l["clicks"] for l in links), default=0),
             "html": html,
             "links": links,
         })
 
-    placed = sum(e["clicks"] for e in emails_out)
+    placed = sum(link["clicks"] for email in emails_out for link in email["links"])
     return {
         "campaign": {"slug": c.slug, "title": c.title, "status": c.status,
                      "sender_name": c.sender_name or "", "sender_email": c.sender_email or ""},
@@ -2857,14 +2898,12 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
             "emails": len(emails_out),
             "clicks": len(events),
             "clicks_placed": placed,
-            "clicks_unplaced": max(0, len(events) - placed),
+            "clicks_unplaced": len(events) - placed,
             "unique_clickers": len(all_clickers),
             "links_clicked": sum(1 for e in emails_out for l in e["links"] if l["clicks"] > 0),
         },
-        "note": ("Clicks come from this app's own tracker, which records the exact link each "
-                 "click left from. Links that cannot be redirected (mailto:, tel:, #, "
-                 "unsubscribe) are listed but can never carry a click. Clicks imported from "
-                 "the provider name no link, so they are counted but cannot be placed."),
+        "note": ("The map shows the current email. Earlier clicks on a uniquely matched "
+                 "product CTA are included in its count."),
     }
 
 

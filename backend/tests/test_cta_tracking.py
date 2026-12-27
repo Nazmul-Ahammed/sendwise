@@ -1,6 +1,11 @@
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from app import models
+from app.routes import campaign_clickmap
 from app.copy_engine import generate, locked_cta_url
 from app.email_templates import body_to_html
 
@@ -55,6 +60,47 @@ class MandatoryCtaTrackingTests(unittest.TestCase):
         self.assertNotIn("https://old.example/demo", html)
         params = parse_qs(urlsplit(forced).query)
         self.assertEqual(params["utm_campaign"], ["Old Live Campaign"])
+
+
+class CampaignClickMapTests(unittest.TestCase):
+    def test_legacy_cta_counts_merge_without_changing_original_targets(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        models.Base.metadata.create_all(engine)
+        title = "9 December | Managerium"
+        canonical = locked_cta_url("Managerium", title, "E1")
+        legacy = "https://ibos.io/managerium/?utm_source=Sendwise"
+        unrelated = "https://ibos.io/managerium/?utm_source=Other"
+        with Session(engine) as db:
+            db.add(models.Campaign(
+                slug="managerium-click-map", title=title, status="sent", product="Managerium",
+                emails_json=[{
+                    "ref": "E1", "body": "Explore Managerium ERP -> https://ibos.io/managerium/",
+                }]
+            ))
+            for email, target in [
+                ("a@example.com", legacy), ("a@example.com", canonical),
+                ("b@example.com", legacy), ("c@example.com", unrelated),
+                ("d@example.com", ""),
+            ]:
+                db.add(models.EngagementEvent(
+                    campaign_slug="managerium-click-map", ref="E1", email=email,
+                    event_type="click", raw_json={"target": target},
+                ))
+            db.commit()
+            result = campaign_clickmap("managerium-click-map", db)
+            email = result["emails"][0]
+            self.assertEqual(email["clicks"], 4)
+            self.assertEqual(email["unique_clickers"], 3)
+            self.assertEqual(len(email["links"]), 1)
+            link = email["links"][0]
+            self.assertEqual(link["text"], "Explore Managerium ERP")
+            self.assertEqual(link["url"], canonical)
+            self.assertEqual(link["clicks"], 3)
+            self.assertEqual(link["unique_clickers"], 2)
+            self.assertEqual(link["historical_clicks"], 2)
+            self.assertEqual(result["totals"]["clicks_unplaced"], 2)
+            self.assertEqual(db.query(models.EngagementEvent).first().raw_json["target"], legacy)
 
 
 if __name__ == "__main__":

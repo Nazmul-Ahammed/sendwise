@@ -909,7 +909,12 @@ export default function CampaignDetailPage() {
                 <h3>Click map</h3>
                 <span className="hint">rendered email · badges sized by clicks</span>
               </div>
-              {clickmapErr && <div className="note n-warn"><span>⚠ {clickmapErr}</span></div>}
+              {clickmapErr && (
+                <div className="note n-warn">
+                  <span>{clickmapErr}</span>
+                  <button type="button" className="btn btn-sm btn-secondary" onClick={loadClickmap}>Retry</button>
+                </div>
+              )}
               {!clickmap && !clickmapErr && (
                 <div className="loading"><span className="spinner" /> Loading click map…</div>
               )}
@@ -918,9 +923,8 @@ export default function CampaignDetailPage() {
                   {clickmap.totals.clicks_unplaced > 0 && (
                     <div className="note n-info" style={{ marginTop: 0 }}>
                       <span>
-                        <b>{clickmap.totals.clicks_unplaced}</b> click(s) came from the provider
-                        without naming a link, so they are counted but cannot be drawn on the
-                        message.
+                        <b>{clickmap.totals.clicks_unplaced}</b> clicks could not be matched to a current
+                        email link. They are included in the campaign tracking totals.
                       </span>
                     </div>
                   )}

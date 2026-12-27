@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 /**
- * Click map - the sent email rendered as it was sent, with a click count drawn on
+ * Click map - the current email rendered in a preview, with a click count drawn on
  * every link, the way Mailchimp's Click Performance report does it.
  *
  * It is a *link-level* map, not a pixel heatmap: an email cannot run JavaScript, so no
@@ -22,6 +22,22 @@ const hideCompliance = (html = "") =>
 
 const fmt = (n) => (n ?? 0).toLocaleString();
 
+const totalClicksForLink = (link) => link.clicks || 0;
+const uniqueClicksForLink = (link) => link.unique_clickers || 0;
+
+function ToggleButton({ active, onClick, children }) {
+  return (
+    <button
+      type="button"
+      aria-pressed={active}
+      className={`btn btn-sm ${active ? "btn-primary" : "btn-secondary"}`}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
 export default function ClickMap({ emails = [], selectedRef, onSelect, recipients = 0 }) {
   const list = Array.isArray(emails) ? emails : [];
   const email = list.find((e) => e.ref === selectedRef) || list[0] || null;
@@ -32,33 +48,25 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
   const [view, setView] = useState("map"); // map | table
   const [metric, setMetric] = useState("total"); // total | unique
 
-  // The number drawn on a link depends on the chosen metric.
-  const valueOf = (l) => (metric === "unique" ? l.unique_clickers || 0 : l.clicks || 0);
+  const valueOf = metric === "unique" ? uniqueClicksForLink : totalClicksForLink;
+  const links = useMemo(() => (
+    [...(email?.links || [])]
+      .filter((link) => link.clickable !== false && link.text && /^https?:\/\//i.test(link.url))
+      .sort((a, b) => valueOf(b) - valueOf(a) || a.url.localeCompare(b.url))
+  ), [email, valueOf]);
 
-  const links = useMemo(() => {
-    const rows = [...(email?.links || [])].filter((l) => l.clickable !== false);
-    rows.sort((a, b) => valueOf(b) - valueOf(a) || (a.url < b.url ? -1 : 1));
-    return rows;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [email, metric]);
-
-  const clicked = links.filter((l) => valueOf(l) > 0);
-  const max = clicked.reduce((m, l) => Math.max(m, valueOf(l)), 0);
+  const clicked = links.filter((link) => valueOf(link) > 0);
+  const max = clicked.reduce((highest, link) => Math.max(highest, valueOf(link)), 0);
   const totalClicks = email?.clicks || 0;
   const uniqueClicks = email?.unique_clickers || 0;
   const clickRate = recipients > 0 ? ((uniqueClicks / recipients) * 100).toFixed(2) : null;
 
-  // Look each clicked link up by its href, tolerating `&amp;` vs `&`.
-  const byUrl = useMemo(() => {
-    const m = {};
-    for (const l of clicked) {
-      if (!l?.url) continue;
-      m[l.url] = l;
-      m[l.url.replace(/&/g, "&amp;")] = l;
-      m[l.url.replace(/&amp;/g, "&")] = l;
-    }
-    return m;
-  }, [clicked]);
+  // Keep this lookup stable across overlay renders.
+  const byUrl = useMemo(() => new Map(
+    (email?.links || [])
+      .filter((link) => link.clicks > 0 && link.text && link.clickable !== false)
+      .map((link) => [link.url, link])
+  ), [email]);
 
   useEffect(() => {
     setMarks([]);
@@ -68,7 +76,7 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
 
     let cancelled = false;
     let observer = null;
-    let started = false;
+    let observedDocument = null;
 
     function layout() {
       if (cancelled) return;
@@ -80,11 +88,10 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
       const height = Math.max(body.scrollHeight, doc.documentElement?.scrollHeight || 0);
       if (height) iframe.style.height = `${height}px`;
 
-      const frame = iframe.getBoundingClientRect();
       const next = [];
       doc.querySelectorAll("a[href]").forEach((a) => {
         const href = (a.getAttribute("href") || "").trim();
-        const link = byUrl[href] || byUrl[href.replace(/&amp;/g, "&")];
+        const link = byUrl.get(href);
         if (!link) return;
         const r = a.getBoundingClientRect();
         next.push({
@@ -92,8 +99,8 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
           url: link.url,
           clicks: link.clicks || 0,
           unique: link.unique_clickers || 0,
-          top: r.top - frame.top,
-          left: r.left - frame.left,
+          top: r.top,
+          left: r.left,
           width: r.width,
           height: r.height,
         });
@@ -102,17 +109,15 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
     }
 
     function onLoad() {
-      if (started) return;
-      started = true;
+      const doc = iframe.contentDocument;
+      if (!doc?.body || doc === observedDocument) return;
+      observedDocument = doc;
+      observer?.disconnect();
       layout();
-      try {
+      if (typeof ResizeObserver !== "undefined") {
         observer = new ResizeObserver(layout);
-        observer.observe(iframe.contentDocument.documentElement);
-      } catch {
-        /* ResizeObserver is optional */
+        observer.observe(doc.body);
       }
-      setTimeout(layout, 250);
-      setTimeout(layout, 1000);
     }
 
     iframe.addEventListener("load", onLoad);
@@ -150,16 +155,6 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
       border: `rgba(185, 28, 28, ${(0.35 + 0.55 * t).toFixed(2)})`,
     };
   };
-
-  const Btn = ({ on, children, onClick }) => (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`btn btn-sm ${on ? "btn-primary" : "btn-secondary"}`}
-    >
-      {children}
-    </button>
-  );
 
   return (
     <div className="stack">
@@ -205,13 +200,13 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
       {/* Controls: Map / Table, Total / Unique */}
       <div className="inline between" style={{ flexWrap: "wrap", gap: 8 }}>
         <div className="inline" style={{ gap: 6 }}>
-          <Btn on={view === "map"} onClick={() => setView("map")}>Click map</Btn>
-          <Btn on={view === "table"} onClick={() => setView("table")}>Table</Btn>
+          <ToggleButton active={view === "map"} onClick={() => setView("map")}>Click map</ToggleButton>
+          <ToggleButton active={view === "table"} onClick={() => setView("table")}>Table</ToggleButton>
         </div>
         <div className="inline" style={{ gap: 6 }}>
           <span style={{ fontSize: 11.5, color: "var(--ink-3)" }}>Show</span>
-          <Btn on={metric === "total"} onClick={() => setMetric("total")}>Total clicks</Btn>
-          <Btn on={metric === "unique"} onClick={() => setMetric("unique")}>Unique clicks</Btn>
+          <ToggleButton active={metric === "total"} onClick={() => setMetric("total")}>Total clicks</ToggleButton>
+          <ToggleButton active={metric === "unique"} onClick={() => setMetric("unique")}>Unique clicks</ToggleButton>
         </div>
       </div>
 
@@ -220,8 +215,7 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
           {totalClicks === 0 && (
             <div className="note n-info" style={{ marginTop: 0 }}>
               <span>
-                No clicks recorded for this send yet. The map fills in as recipients click -
-                Mailchimp's map works the same way, from the links it rewrote.
+                This email has no recorded link clicks yet.
               </span>
             </div>
           )}
@@ -239,7 +233,8 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
               title={`Click map ${email.ref}`}
               srcDoc={hideCompliance(email.html)}
               sandbox="allow-same-origin"
-              style={{ width: "100%", border: 0, display: "block", background: "#F6F4FB" }}
+              tabIndex={-1}
+              style={{ width: "100%", border: 0, display: "block", background: "#F6F4FB", pointerEvents: "none" }}
             />
             <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
               {marks.map((m) => {
@@ -340,16 +335,13 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
                         <td className="num-cell mono" style={{ color: "var(--ink-3)" }}>{i + 1}</td>
                         <td>
                           <div style={{ fontSize: 12.5 }}>
-                            {l.text || <span style={{ color: "var(--ink-3)" }}>(no label)</span>}
+                            <a href={l.url} target="_blank" rel="noopener noreferrer">{l.text}</a>
                           </div>
                           <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", wordBreak: "break-all" }}>
                             {l.url}
                           </div>
-                          {l.clickable === false && (
-                            <span className="badge b-neutral" style={{ marginTop: 3 }}>not tracked</span>
-                          )}
-                          {l.orphan && (
-                            <span className="badge b-neutral" style={{ marginTop: 3 }}>sent earlier · copy changed</span>
+                          {l.historical_clicks > 0 && (
+                            <span className="hint">Includes {fmt(l.historical_clicks)} earlier CTA clicks</span>
                           )}
                         </td>
                         <td className="num-cell mono"><b>{fmt(l.clicks)}</b></td>
