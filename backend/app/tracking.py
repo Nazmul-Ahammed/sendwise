@@ -167,8 +167,10 @@ def rewrite_links(html, base, token, skip_contains=("unsubscribe",)):
     but an unsubscribe that depends on a redirect is a compliance risk, and one that
     depends on this app being reachable is worse. Those are left exactly as they are.
     """
+    from html import unescape
+
     def swap(match):
-        quote_char, target = match.group(1), match.group(2)
+        quote_char, target = match.group(1), unescape(match.group(2))
         if _SKIP.match(target):
             return match.group(0)
         low = target.lower()

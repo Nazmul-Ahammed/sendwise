@@ -7,7 +7,7 @@ import bleach
 from bleach.css_sanitizer import CSSSanitizer
 from bleach._vendor import html5lib
 
-from .copy_engine import _utm_url, locked_cta_url
+from .copy_engine import _utm_url, locked_cta_url, tag_campaign_html
 
 TAGS = frozenset("a abbr b blockquote br caption center code col colgroup div em h1 h2 h3 h4 h5 h6 hr i img li ol p pre s small span strong sub sup table tbody td th thead tfoot tr u ul".split())
 DROP_WITH_CONTENT = {"script", "style", "noscript", "iframe", "object", "embed", "svg", "math", "form", "template", "head"}
@@ -103,4 +103,4 @@ def render(campaign, row, unsubscribe_url=""):
     if unsubscribe_url:
         label = "আনসাবস্ক্রাইব করুন" if (campaign.audience_options or {}).get("email_language") in ("bn", "mixed") else "Unsubscribe"
         unsub = f'<p style="font:12px Arial,sans-serif"><a href="{escape(unsubscribe_url, quote=True)}">{label}</a></p>'
-    return '<!doctype html><html><head><meta charset="utf-8"></head><body>' + preheader + _serialize(body) + unsub + "</body></html>"
+    return '<!doctype html><html><head><meta charset="utf-8"></head><body>' + preheader + tag_campaign_html(_serialize(body), campaign, ref) + unsub + "</body></html>"

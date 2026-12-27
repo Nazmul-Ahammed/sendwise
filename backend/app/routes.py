@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session, load_only
 from . import models
 from . import open_signal
 from . import tracking
+from .copy_engine import campaign_link, tag_campaign_html
 from . import delivery_ledger as ledger
 from . import delivery_sync as dstat
 from .auth import create_token, hash_password, require_user, verify_password
@@ -283,11 +284,12 @@ def _final_html(c, e, unsubscribe_url=""):
     forced_cta = locked_cta_url(
         c.product, c.title or c.slug, e.get("ref") or f"E{e.get('stage') or 1}",
     )
-    return body_to_html(body, product_key_for(c.product), variant=e.get("journey_phase", 1),
+    html = body_to_html(body, product_key_for(c.product), variant=e.get("journey_phase", 1),
                         headline=(e.get("subject") or c.title or "").strip(),
                         unsubscribe_url=unsubscribe_url, force_cta_url=forced_cta,
                         signer_name=c.sender_name or "",
                         language=(c.audience_options or {}).get("email_language", ""))
+    return tag_campaign_html(html, c, e.get("ref") or f"E{e.get('stage') or 1}")
 
 
 def _normalise_emails(emails):
@@ -1822,11 +1824,11 @@ def _record_hit(db, request, token, kind, target=""):
         occurred_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         raw_json={"source": "own-tracker",
                   "forwarded_for": request.headers.get("x-forwarded-for", "")[:120],
-                  "target": str(target or "")[:300]},
+                  "target": str(target or "")},
     ))
     db.commit()
     return {"email": email, "kind": kind, "machine": machine, "campaign": parsed["slug"],
-            "ref": parsed["ref"], "target": str(target or "")[:300]}
+            "ref": parsed["ref"], "target": str(target or "")}
 
 
 @router.get("/track/o/{name}")
@@ -1865,7 +1867,15 @@ def track_click(name: str, request: Request, u: str = "", db: Session = Depends(
         # to an arbitrary scheme is a phishing vector.
         raise HTTPException(status_code=400, detail="Destination must be http or https")
     try:
-        _record_hit(db, request, name, "click", target=target)
+        target = target.replace("&amp;", "&")
+        hit = _record_hit(db, request, name, "click", target=target)
+        if hit and hit["campaign"] and any(
+                key not in target for key in ("utm_source=", "utm_medium=", "utm_campaign=",
+                                              "utm_term=", "utm_content=")):
+            campaign = db.query(models.Campaign).filter_by(slug=hit["campaign"]).first()
+            if campaign:
+                target = campaign_link(target, campaign.product, campaign.title or campaign.slug,
+                                       hit["ref"] or "E1")
     except Exception:  # noqa: BLE001 - never block the reader
         db.rollback()
     return RedirectResponse(url=target, status_code=302)
@@ -2614,12 +2624,18 @@ def campaign_engagement(slug: str, db: Session = Depends(get_db)):
         return round(n / recipients_total * 100, 2) if recipients_total else 0.0
 
     link_counts = {}
+    resolved_links = {}
     for e in events:
         if e.event_type != "click":
             continue
         url = str((e.raw_json or {}).get("target") or "").strip()
         if url:
-            link_counts[url] = link_counts.get(url, 0) + 1
+            ref = (e.ref or "E1").upper()
+            key = (ref, url)
+            if key not in resolved_links:
+                resolved_links[key] = campaign_link(url, c.product, c.title or c.slug, ref)
+            target = resolved_links[key]
+            link_counts[target] = link_counts.get(target, 0) + 1
 
     # Scoped to THIS campaign. Reading the whole suppression table made every campaign's
     # page report the account-wide total: four different sends all showed "Unsubscribed 55",
@@ -2855,7 +2871,7 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
                    for url in display_anchors}
         for url, cell in counts.items():
             target = url if url in by_link else None
-            if target is None and canonical:
+            if target is None:
                 matches = [href for href in by_link if _legacy_cta_matches(url, href)]
                 if len(matches) == 1:
                     target = matches[0]
@@ -2902,8 +2918,6 @@ def campaign_clickmap(slug: str, db: Session = Depends(get_db)):
             "unique_clickers": len(all_clickers),
             "links_clicked": sum(1 for e in emails_out for l in e["links"] if l["clicks"] > 0),
         },
-        "note": ("The map shows the current email. Earlier clicks on a uniquely matched "
-                 "product CTA are included in its count."),
     }
 
 

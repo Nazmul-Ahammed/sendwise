@@ -5,7 +5,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app import models
-from app.routes import campaign_clickmap
+from app.routes import campaign_clickmap, campaign_engagement, _final_html
+from app.tracking import rewrite_links
 from app.copy_engine import generate, locked_cta_url
 from app.email_templates import body_to_html
 
@@ -63,6 +64,32 @@ class MandatoryCtaTrackingTests(unittest.TestCase):
 
 
 class CampaignClickMapTests(unittest.TestCase):
+    def test_top_links_and_tracking_preserve_full_campaign_url_per_email(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        models.Base.metadata.create_all(engine)
+        name = "10 December | Travilo"
+        base = "https://travilo.io/book-your-free-demo-form"
+        row = {"ref": "E1", "body": "Explore Travilo -> " + base}
+        with Session(engine) as db:
+            campaign = models.Campaign(slug="travilo", title=name, product="Travilo",
+                                       emails_json=[row])
+            db.add(campaign)
+            for ref in ["E1", "E1", "E2"]:
+                db.add(models.EngagementEvent(
+                    campaign_slug="travilo", event_type="click", email="a@example.com",
+                    ref=ref, raw_json={"target": base + "?utm_source=Sendwise"}))
+            db.commit()
+            report = campaign_engagement("travilo", db)
+            expected = locked_cta_url("Travilo", name, "E1")
+            self.assertEqual(report["mailchimp"]["top_links"], [
+                {"url": expected, "clicks": 2},
+                {"url": locked_cta_url("Travilo", name, "E2"), "clicks": 1},
+            ])
+            html = rewrite_links(_final_html(campaign, row), "https://example.com", "token")
+            redirect = html.split('href="', 1)[1].split('"', 1)[0]
+            self.assertEqual(parse_qs(urlsplit(redirect).query)["u"], [expected])
+
     def test_legacy_cta_counts_merge_without_changing_original_targets(self):
         engine = create_engine("sqlite:///:memory:")
         self.addCleanup(engine.dispose)

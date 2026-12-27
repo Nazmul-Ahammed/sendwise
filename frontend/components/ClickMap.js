@@ -340,9 +340,6 @@ export default function ClickMap({ emails = [], selectedRef, onSelect, recipient
                           <div className="mono" style={{ fontSize: 11, color: "var(--ink-3)", wordBreak: "break-all" }}>
                             {l.url}
                           </div>
-                          {l.historical_clicks > 0 && (
-                            <span className="hint">Includes {fmt(l.historical_clicks)} earlier CTA clicks</span>
-                          )}
                         </td>
                         <td className="num-cell mono"><b>{fmt(l.clicks)}</b></td>
                         <td className="num-cell mono">{fmt(l.unique_clickers)}</td>

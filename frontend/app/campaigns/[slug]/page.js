@@ -934,9 +934,6 @@ export default function CampaignDetailPage() {
                     onSelect={setSel}
                     recipients={campaign.audience_count || 0}
                   />
-                  <div className="note n-info" style={{ marginTop: 12 }}>
-                    <span>{clickmap.note}</span>
-                  </div>
                 </>
               )}
             </div>

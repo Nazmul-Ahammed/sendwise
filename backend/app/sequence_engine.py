@@ -36,7 +36,7 @@ from . import sending_policy
 from . import tracking
 from . import delivery_ledger as ledger
 from .db import SessionLocal
-from .copy_engine import locked_cta_url, product_key
+from .copy_engine import locked_cta_url, product_key, tag_campaign_html
 from .email_templates import body_to_html
 
 _log = logging.getLogger("sendwise")
@@ -504,6 +504,7 @@ def _send_one(db, campaign, row, email, token):
             signer_name=campaign.sender_name or "",
             language=(campaign.audience_options or {}).get("email_language", ""),
         )
+        html = tag_campaign_html(html, campaign, row.get("ref") or f"E{row.get('stage') or 1}")
     # Our own pixel and click redirects. The provider's tracking is switched off below:
     # it cannot be read back (their message lookup hangs and their webhook never
     # delivers), so leaving it on would only produce a second, unreadable set of numbers.

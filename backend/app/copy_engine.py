@@ -209,6 +209,43 @@ def locked_cta_url(product, campaign_name, email_ref="E1", purpose="cta",
     return _utm_url(cfg["cta_url"], campaign_name, email_ref, purpose, position)
 
 
+def campaign_link(url, product, name, ref):
+    """Complete campaign tags while preserving other query fields and button IDs."""
+    url = url.replace("&amp;", "&")
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return url
+    if "unsubscribe" in parts.path.lower() or "/api/track/" in parts.path:
+        return url
+    params = dict(parse_qsl(parts.query))
+    content = params.get("utm_content", "")
+    position, purpose = "bottom_primary", "cta"
+    if content.startswith(ref + "_") and content.count("_") >= 2:
+        position, purpose = content[len(ref) + 1:].rsplit("_", 1)
+    approved = locked_cta_url(product, name, ref)
+    if approved and not parts.fragment:
+        destination = urlsplit(approved)
+        if (parts.scheme, parts.netloc, parts.path) == (
+                destination.scheme, destination.netloc, destination.path):
+            url = parts._replace(fragment=destination.fragment).geturl()
+    return _utm_url(url, name, ref, purpose, position)
+
+
+def tag_campaign_html(html, campaign, ref):
+    """Apply the same URL policy to rendered previews and outgoing campaign links."""
+    from html import escape, unescape
+
+    def tag(match):
+        href = unescape(match[2])
+        url = campaign_link(href, campaign.product, campaign.title or campaign.slug, ref)
+        return match[1] + escape(url, quote=True) + match[3]
+
+    return re.sub(r'(<a\b[^>]*?\bhref=")(https?://[^"]+)(")', tag, html, flags=re.I)
+
+
 def _normalize_llm_body(body, subject, preview, signer, cta, cta_url, greeting="Hi there,", signoff="Best regards,"):
     """Enforce Sendwise structure even when a provider returns imperfect copy."""
     text = str(body or "").replace("\r\n", "\n").strip()
