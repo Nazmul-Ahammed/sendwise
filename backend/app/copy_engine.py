@@ -211,7 +211,10 @@ def locked_cta_url(product, campaign_name, email_ref="E1", purpose="cta",
 
 def campaign_link(url, product, name, ref):
     """Complete campaign tags while preserving other query fields and button IDs."""
-    url = url.replace("&amp;", "&")
+    from html import unescape
+
+    url = unescape(str(url or "").strip()).replace("&amp;", "&")
+    ref = str(ref or "E1").strip().upper() or "E1"
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -223,7 +226,7 @@ def campaign_link(url, product, name, ref):
     params = dict(parse_qsl(parts.query))
     content = params.get("utm_content", "")
     position, purpose = "bottom_primary", "cta"
-    if content.startswith(ref + "_") and content.count("_") >= 2:
+    if content.upper().startswith(ref + "_") and content.count("_") >= 2:
         position, purpose = content[len(ref) + 1:].rsplit("_", 1)
     approved = locked_cta_url(product, name, ref)
     if approved and not parts.fragment:
@@ -234,16 +237,21 @@ def campaign_link(url, product, name, ref):
     return _utm_url(url, name, ref, purpose, position)
 
 
-def tag_campaign_html(html, campaign, ref):
-    """Apply the same URL policy to rendered previews and outgoing campaign links."""
+def _tag_html_links(html, product, name, ref):
+    """Apply campaign UTM policy to every http(s) anchor in HTML."""
     from html import escape, unescape
 
     def tag(match):
-        href = unescape(match[2])
-        url = campaign_link(href, campaign.product, campaign.title or campaign.slug, ref)
-        return match[1] + escape(url, quote=True) + match[3]
+        href = unescape(match.group(3))
+        url = campaign_link(href, product, name, ref)
+        return match.group(1) + escape(url, quote=True) + match.group(4)
 
-    return re.sub(r'(<a\b[^>]*?\bhref=")(https?://[^"]+)(")', tag, html, flags=re.I)
+    return re.sub(r'(<a\b[^>]*?\bhref\s*=\s*(["\']))(https?://[^"\']+)(\2)', tag, html, flags=re.I)
+
+
+def tag_campaign_html(html, campaign, ref):
+    """Apply the same URL policy to rendered previews and outgoing campaign links."""
+    return _tag_html_links(html, campaign.product, campaign.title or campaign.slug, ref)
 
 
 def _normalize_llm_body(body, subject, preview, signer, cta, cta_url, greeting="Hi there,", signoff="Best regards,"):
@@ -895,12 +903,14 @@ def generate(product, offer="", sender_name="", stage_focus="", audience_name=""
     preview = preview.replace("\u2014", "-")
     body = body.replace("\u2014", "-")
     from .email_templates import body_to_html
+    forced_cta = locked_cta_url(product, campaign_name or campaign_slug, email_ref) or ""
+    raw_html = body_to_html(body, product_key(product), variant=phase, headline=subject,
+                            force_cta_url=forced_cta, signer_name=sender_name, language=language)
     return {
         "subject": subject,
         "preview_text": preview,
         "body": body,
-        "body_html": body_to_html(body, product_key(product), variant=phase, headline=subject,
-                                  signer_name=sender_name, language=language),
+        "body_html": _tag_html_links(raw_html, product, campaign_name or campaign_slug, email_ref),
         "cta_url": cta_url,
         "cta_label": cta_label,
         "product_name": cfg["name"],

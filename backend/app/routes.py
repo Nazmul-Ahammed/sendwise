@@ -217,6 +217,24 @@ def _campaign_status(c, enrollment):
     return effective_status
 
 
+def _normalized_campaign_emails(c: models.Campaign):
+    """Return shallow copies of campaign emails with complete UTM links."""
+    name = c.title or c.slug
+    out = []
+    for row in (c.emails_json or []):
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        item = dict(row)
+        ref = str(item.get("ref") or f"E{item.get('stage') or 1}").strip().upper() or "E1"
+        if item.get("cta_url"):
+            item["cta_url"] = campaign_link(item["cta_url"], c.product, name, ref)
+        if item.get("body_html"):
+            item["body_html"] = tag_campaign_html(item["body_html"], c, ref)
+        out.append(item)
+    return out
+
+
 def _campaign_dict(c: models.Campaign, db=None):
     enrollment = _enrollment_summary(db, c.slug)
     return {
@@ -238,7 +256,7 @@ def _campaign_dict(c: models.Campaign, db=None):
         "click_rate": c.click_rate,
         "delivery_rate": c.delivery_rate,
         "sequence": c.sequence_json or [],
-        "emails": c.emails_json or [],
+        "emails": _normalized_campaign_emails(c),
         "qa": c.qa_json or [],
         "gates": c.gates_json or [],
         "audience_options": c.audience_options or {},
@@ -1867,15 +1885,18 @@ def track_click(name: str, request: Request, u: str = "", db: Session = Depends(
         # to an arbitrary scheme is a phishing vector.
         raise HTTPException(status_code=400, detail="Destination must be http or https")
     try:
-        target = target.replace("&amp;", "&")
-        hit = _record_hit(db, request, name, "click", target=target)
-        if hit and hit["campaign"] and any(
-                key not in target for key in ("utm_source=", "utm_medium=", "utm_campaign=",
-                                              "utm_term=", "utm_content=")):
-            campaign = db.query(models.Campaign).filter_by(slug=hit["campaign"]).first()
-            if campaign:
-                target = campaign_link(target, campaign.product, campaign.title or campaign.slug,
-                                       hit["ref"] or "E1")
+        from html import unescape
+        target = unescape(target).replace("&amp;", "&")
+        payload = tracking.verify(name, _tracking_secret(db))
+        if payload:
+            xid, _email = tracking.read_token(payload)
+            parsed = open_signal.parse_x_unique_id(xid) if xid else {}
+            if parsed.get("slug"):
+                campaign = db.query(models.Campaign).filter_by(slug=parsed["slug"]).first()
+                if campaign:
+                    target = campaign_link(target, campaign.product, campaign.title or campaign.slug,
+                                           parsed.get("ref") or "E1")
+        _record_hit(db, request, name, "click", target=target)
     except Exception:  # noqa: BLE001 - never block the reader
         db.rollback()
     return RedirectResponse(url=target, status_code=302)
@@ -2623,14 +2644,16 @@ def campaign_engagement(slug: str, db: Session = Depends(get_db)):
     def _pct(n):
         return round(n / recipients_total * 100, 2) if recipients_total else 0.0
 
+    from html import unescape
+
     link_counts = {}
     resolved_links = {}
     for e in events:
         if e.event_type != "click":
             continue
-        url = str((e.raw_json or {}).get("target") or "").strip()
+        url = unescape(str((e.raw_json or {}).get("target") or "")).strip()
         if url:
-            ref = (e.ref or "E1").upper()
+            ref = (e.ref or "E1").strip().upper() or "E1"
             key = (ref, url)
             if key not in resolved_links:
                 resolved_links[key] = campaign_link(url, c.product, c.title or c.slug, ref)
@@ -3298,7 +3321,7 @@ def generate_copy(slug: str, db: Session = Depends(get_db), overwrite_html: bool
             "subject": gen["subject"],
             "preview_text": gen["preview_text"],
             "body": gen["body"],
-            "body_html": gen["body_html"],
+            "body_html": tag_campaign_html(gen["body_html"], c, email_ref),
             "cta_url": gen["cta_url"],
             "cta_label": gen.get("cta_label"),
             "journey_phase": gen.get("journey_phase"),

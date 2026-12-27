@@ -4,10 +4,11 @@ from urllib.parse import parse_qs, urlsplit
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app import models
-from app.routes import campaign_clickmap, campaign_engagement, _final_html
+from types import SimpleNamespace
+from app import models, tracking
+from app.routes import campaign_clickmap, campaign_engagement, _campaign_dict, _final_html, track_click
 from app.tracking import rewrite_links
-from app.copy_engine import generate, locked_cta_url
+from app.copy_engine import generate, locked_cta_url, tag_campaign_html
 from app.email_templates import body_to_html
 
 
@@ -128,6 +129,79 @@ class CampaignClickMapTests(unittest.TestCase):
             self.assertEqual(link["historical_clicks"], 2)
             self.assertEqual(result["totals"]["clicks_unplaced"], 2)
             self.assertEqual(db.query(models.EngagementEvent).first().raw_json["target"], legacy)
+
+    def test_track_click_completes_utm_before_recording_and_redirecting(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        models.Base.metadata.create_all(engine)
+        name = "10 December | Travilo"
+        base = "https://travilo.io/book-your-free-demo-form"
+        partial = base + "?utm_source=Sendwise"
+        with Session(engine) as db:
+            db.add(models.Campaign(slug="travilo", title=name, product="Travilo", emails_json=[]))
+            db.commit()
+            token = tracking.sign(
+                tracking.make_token("sw-seq-travilo-E1-abcdef1234", "reader@example.com"),
+                tracking.secret_for(db),
+            )
+            req = SimpleNamespace(
+                headers={"user-agent": "Mozilla/5.0"},
+                client=SimpleNamespace(host="203.0.113.10"),
+            )
+            resp = track_click(token, req, u=partial, db=db)
+            expected = locked_cta_url("Travilo", name, "E1")
+            self.assertEqual(resp.status_code, 302)
+            self.assertEqual(resp.headers["location"], expected)
+            ev = db.query(models.EngagementEvent).one()
+            self.assertEqual(ev.raw_json["target"], expected)
+
+    def test_tag_campaign_html_handles_single_and_double_quotes(self):
+        campaign = SimpleNamespace(product="Travilo", title="10 December | Travilo", slug="travilo")
+        html = (
+            "<a href='https://travilo.io/book-your-free-demo-form?utm_source=Sendwise'>One</a>"
+            '<a href = "https://travilo.io/book-your-free-demo-form">Two</a>'
+            '<a href="https://sendwise.ibos.agency/api/unsubscribe?token=abc">Unsub</a>'
+        )
+        tagged = tag_campaign_html(html, campaign, "e2")
+        expected = locked_cta_url("Travilo", "10 December | Travilo", "E2")
+        self.assertIn(f"href='{expected.replace('&', '&amp;')}'", tagged)
+        self.assertIn(f'href = "{expected.replace("&", "&amp;")}"', tagged)
+        self.assertIn('href="https://sendwise.ibos.agency/api/unsubscribe?token=abc"', tagged)
+
+    def test_campaign_dict_and_engagement_normalize_partial_and_escaped_links(self):
+        engine = create_engine("sqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        models.Base.metadata.create_all(engine)
+        name = "10 December | Travilo"
+        base = "https://travilo.io/book-your-free-demo-form"
+        with Session(engine) as db:
+            campaign = models.Campaign(
+                slug="travilo-norm", title=name, product="Travilo",
+                emails_json=[{
+                    "ref": "E1",
+                    "cta_url": base + "?utm_source=Sendwise",
+                    "body_html": f'<a href="{base}?utm_source=Sendwise">CTA</a>',
+                }],
+            )
+            db.add(campaign)
+            db.add(models.EngagementEvent(
+                campaign_slug="travilo-norm", event_type="click", email="a@example.com",
+                ref="e1", raw_json={"target": base + "?utm_source=Sendwise&amp;ref=x"},
+            ))
+            db.commit()
+            data = _campaign_dict(campaign, db)
+            expected = locked_cta_url("Travilo", name, "E1")
+            self.assertEqual(data["emails"][0]["cta_url"], expected)
+            self.assertIn(expected.replace("&", "&amp;"), data["emails"][0]["body_html"])
+            report = campaign_engagement("travilo-norm", db)
+            top_url = report["mailchimp"]["top_links"][0]["url"]
+            params = parse_qs(urlsplit(top_url).query)
+            self.assertEqual(params["ref"], ["x"])
+            self.assertEqual(params["utm_source"], ["Sendwise"])
+            self.assertEqual(params["utm_medium"], ["Email Marketing"])
+            self.assertEqual(params["utm_campaign"], [name])
+            self.assertEqual(params["utm_term"], ["Winter_Sale"])
+            self.assertEqual(params["utm_content"], ["E1_bottom_primary_cta"])
 
 
 if __name__ == "__main__":
